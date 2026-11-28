@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "1.4";
+  var VERSION = "2.0";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -15,7 +15,8 @@
     key: "", model: "claude-haiku-5-5", name: "", maps: "apple",
     voice: "", rate: "1", alerts: "important", autoopen: false,
     wake: false, wakeword: "jarvis",
-    gkey: "", gvoice: "", persona: "standard"
+    gkey: "", gvoice: "", persona: "standard",
+    calurl: "", calpass: ""
   };
   var store = {
     get: function (k, fallback) {
@@ -349,6 +350,7 @@
     gpsHealth();
     followMap(false);
     navTick();
+    calTick();
     weather.maybeRefresh();
   }
 
@@ -588,7 +590,7 @@
       /* One sentence, said once. The full text stays on screen. */
       var names = worth.slice(0, 2).map(function (a) { return a.event; }).join(" and ");
       var line = "Weather alert for your area: " + names + ".";
-      if (talkState !== "idle" || speaking) { pendingSay = line; } else { speak(line); }
+      if (talkState !== "idle" || speaking) { sayLater(line); } else { speak(line); }
     },
 
     render: function () {
@@ -830,7 +832,7 @@
   }
 
   function sayNav(line, urgent) {
-    if (talkState !== "idle" || speaking) { if (urgent) { pendingSay = line; } return; }
+    if (talkState !== "idle" || speaking) { if (urgent) { sayLater(line); } return; }
     speak(line);
   }
 
@@ -900,6 +902,255 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Calendar and time to leave                                          */
+  /* ------------------------------------------------------------------ */
+
+  var CAL_REFRESH_MS = 10 * 60 * 1000;
+  var CAL_LOOKAHEAD_MS = 36 * 3600 * 1000;
+  var LEAVE_WINDOW_MS = 3 * 3600 * 1000;    /* drive times are checked for events this close */
+  var LEAVE_BUFFER_MS = 5 * 60 * 1000;      /* parking and walking in */
+  var LEAVE_HEADS_UP_MIN = 15;
+
+  var cal = { events: [], at: 0, loading: false, error: "", plans: {}, timer: null };
+
+  function calOn() { return !!(settings.calurl && settings.calpass); }
+  function calUrlOk(u) { return /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(String(u || "")); }
+
+  /* Traffic-aware drive time from here, without drawing a route. */
+  function driveTime(dest, avoid) {
+    avoid = avoid || {};
+    if (!settings.gkey) { return Promise.reject(new Error("Drive times need the Google key in Settings.")); }
+    if (pos.lat === null) { return Promise.reject(new Error("Your position is not known yet.")); }
+    if ((usage().routes || 0) >= ROUTE_CAP) { return Promise.reject(new Error("This month's free routing allowance is used up.")); }
+    addUsage("routes", 1);
+    return fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "X-Goog-Api-Key": settings.gkey,
+        "X-Goog-FieldMask": "routes.duration,routes.distanceMeters"
+      },
+      body: JSON.stringify({
+        origin: { location: { latLng: { latitude: pos.lat, longitude: pos.lon } } },
+        destination: { address: dest },
+        travelMode: "DRIVE",
+        routingPreference: "TRAFFIC_AWARE",
+        routeModifiers: { avoidTolls: !!avoid.tolls, avoidHighways: !!avoid.highways, avoidFerries: false },
+        languageCode: "en-US",
+        units: "IMPERIAL"
+      })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { throw new Error((j.error && j.error.message) || ("Google answered " + r.status)); }
+        var route = j.routes && j.routes[0];
+        if (!route) { var miss = new Error("No drivable route was found to " + dest + "."); miss.noRoute = true; throw miss; }
+        return { durationSec: parseInt(String(route.duration || "0"), 10) || 0, distM: Number(route.distanceMeters) || 0 };
+      });
+    });
+  }
+
+  function calFetch(fromMs, toMs) {
+    if (!calOn()) { return Promise.reject(new Error("The calendar is not connected. Add the calendar link in Settings.")); }
+    if (!calUrlOk(settings.calurl)) { return Promise.reject(new Error("The calendar link in Settings is not a Web app URL ending in /exec.")); }
+    /* Plain text keeps this a simple request, which Apps Script accepts from a web page. The passcode
+       travels in the body, never in the address. */
+    return fetch(settings.calurl, {
+      method: "POST",
+      headers: { "content-type": "text/plain;charset=utf-8" },
+      redirect: "follow",
+      body: JSON.stringify({ pass: settings.calpass, action: "events", from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString() })
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        var j = null;
+        try { j = JSON.parse(t); } catch (e) { j = null; }
+        if (!j) { throw new Error("The calendar bridge did not answer. Check that it is deployed with access set to Anyone."); }
+        if (!j.ok) { throw new Error(j.error || "The calendar bridge refused the request."); }
+        return (j.events || []).map(function (e) {
+          return {
+            id: String(e.id), title: clip(e.title, 120) || "Busy",
+            start: Number(e.start), end: Number(e.end), allDay: !!e.allDay,
+            location: clip(e.location, 200), calendar: clip(e.calendar, 60)
+          };
+        }).filter(function (e) { return isFinite(e.start) && isFinite(e.end); })
+          .sort(function (a, b) { return a.start - b.start; });
+      });
+    });
+  }
+
+  function calRefresh(force) {
+    if (!calOn() || cal.loading) { return; }
+    var now = Date.now();
+    if (!force && now - cal.at < CAL_REFRESH_MS) { return; }
+    cal.loading = true;
+    calFetch(now - 3600 * 1000, now + CAL_LOOKAHEAD_MS).then(function (list) {
+      cal.events = list;
+      cal.at = Date.now();
+      cal.error = "";
+    }).catch(function (e) {
+      cal.at = Date.now() - CAL_REFRESH_MS + 2 * 60 * 1000;   /* try again in two minutes */
+      cal.error = clip(e && e.message, 160) || "The calendar could not be read.";
+    }).then(function () {
+      cal.loading = false;
+      renderAgenda();
+      calTick();
+    });
+  }
+
+  /* A place someone can drive to, not a video link or a room name with no address. */
+  function drivable(where) {
+    where = String(where || "").trim();
+    if (where.length < 4) { return false; }
+    return !/^https?:|zoom\.us|meet\.google|teams\.microsoft|webex|^(tbd|n\/a|online|virtual|phone|call)\b/i.test(where);
+  }
+  function upcoming() {
+    var now = Date.now();
+    return cal.events.filter(function (e) { return !e.allDay && e.end > now; });
+  }
+  function fmtDay(ms) {
+    var d = new Date(ms), t = new Date();
+    var days = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()) - new Date(t.getFullYear(), t.getMonth(), t.getDate())) / 86400000);
+    if (days === 0) { return "Today"; }
+    if (days === 1) { return "Tomorrow"; }
+    return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getDay()] + " " +
+      ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getMonth()] + " " + d.getDate();
+  }
+  function leaveAt(e) {
+    var plan = cal.plans[e.id];
+    return plan && plan.dur !== null && !plan.there ? e.start - LEAVE_BUFFER_MS - plan.dur * 1000 : null;
+  }
+
+  function renderAgenda() {
+    var on = calOn();
+    $("agenda").hidden = !on;
+    document.body.classList.toggle("has-agenda", on);
+    if (!on) { return; }
+    var list = $("agenda-list"), note = $("agenda-note");
+    list.textContent = "";
+    var next = upcoming().slice(0, 2), now = Date.now();
+    next.forEach(function (e) {
+      var li = document.createElement("li");
+      li.className = "agenda-item";
+      var time = document.createElement("span");
+      time.className = "agenda-time";
+      time.textContent = e.start <= now ? "Now" : (fmtDay(e.start) === "Today" ? "" : fmtDay(e.start) + " ") + fmtClock(e.start);
+      var title = document.createElement("span");
+      title.className = "agenda-title";
+      title.textContent = e.title;
+      var sub = document.createElement("span");
+      sub.className = "agenda-sub";
+      var leave = leaveAt(e), plan = cal.plans[e.id];
+      if (leave !== null && e.start > now) {
+        var mins = Math.round((leave - now) / 60000);
+        sub.textContent = (mins <= 0 ? "Leave now" : "Leave by " + fmtClock(leave)) + ", " + fmtDur(plan.dur) + " drive";
+        if (mins <= LEAVE_HEADS_UP_MIN) { sub.classList.add("due"); }
+      } else {
+        sub.textContent = e.location || e.calendar || "";
+      }
+      li.appendChild(time); li.appendChild(title); li.appendChild(sub);
+      if (drivable(e.location)) {
+        var go = document.createElement("button");
+        go.type = "button";
+        go.className = "agenda-go";
+        go.textContent = "Go";
+        go.setAttribute("aria-label", "Start route to " + e.title);
+        go.addEventListener("click", function () { routeFromTap(e.location, e.title); });
+        li.appendChild(go);
+      }
+      list.appendChild(li);
+    });
+    if (cal.error) { note.textContent = "Calendar: " + cal.error; note.hidden = false; }
+    else if (!next.length) { note.textContent = cal.at ? "Nothing on the calendar through tomorrow." : "Reading your calendar."; note.hidden = false; }
+    else { note.hidden = true; }
+  }
+
+  function routeFromTap(dest, label) {
+    addMsg("me", "Route to " + (label || dest));
+    startRoute(dest, nav.avoid).then(function (summary) {
+      addMsg("ai", "Route set. " + summary);
+      speak("Route set. " + summary);
+    }).catch(function (e) {
+      addMsg("note", "Could not start the route here: " + clip(e && e.message, 160));
+      offerMaps("route", dest, false);
+    });
+  }
+
+  function sameDest(a, b) {
+    var norm = function (x) { return String(x || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim(); };
+    return !!norm(a) && norm(a) === norm(b);
+  }
+
+  function calSay(line) {
+    addMsg("ai", line);
+    if (settings.alerts === "off") { return; }
+    if (talkState !== "idle" || speaking) { sayLater(line); } else { speak(line); }
+  }
+
+  /* Works out when to leave for anything coming up with an address, and says so once in good time
+     and once when it is time. Drive times are re-checked more often as the moment gets closer. */
+  function calTick() {
+    if (!calOn() || !started) { return; }
+    var now = Date.now();
+    upcoming().forEach(function (e) {
+      if (!drivable(e.location) || e.start <= now || e.start - now > LEAVE_WINDOW_MS) { return; }
+      var plan = cal.plans[e.id] || (cal.plans[e.id] = { next: 0, dur: null, there: false, heads: false, leave: false, busy: false, misses: 0 });
+      if (plan.dead) { return; }
+      if (nav.active && sameDest(nav.dest, e.location)) { plan.heads = plan.leave = true; return; }
+
+      if (!plan.busy && now >= plan.next && pos.lat !== null && settings.gkey) {
+        plan.busy = true;
+        driveTime(e.location, nav.avoid).then(function (r) {
+          plan.dur = r.durationSec;
+          plan.there = r.distM < 400;
+          var slack = e.start - LEAVE_BUFFER_MS - r.durationSec * 1000 - Date.now();
+          plan.next = Date.now() + Math.max(2 * 60000, Math.min(15 * 60000, slack / 2));
+        }).catch(function (err) {
+          plan.misses++;
+          if ((err && err.noRoute) || plan.misses >= 3) { plan.dead = true; }
+          plan.next = Date.now() + 5 * 60000;
+        }).then(function () { plan.busy = false; renderAgenda(); calTick(); });
+        return;
+      }
+      if (plan.dur === null || plan.there) { return; }
+
+      var mins = Math.round((e.start - LEAVE_BUFFER_MS - plan.dur * 1000 - now) / 60000);
+      var what = e.title + " at " + fmtClock(e.start);
+      if (!plan.leave && mins <= 0) {
+        plan.leave = plan.heads = true;
+        var late = Math.round((now + plan.dur * 1000 - e.start) / 60000);
+        calSay(late > 0
+          ? "You are running late for " + what + ". The drive is " + fmtDur(plan.dur) + ", so you would arrive about " + late + " minutes late."
+          : "Time to leave for " + what + ". The drive is " + fmtDur(plan.dur) + " right now.");
+        renderAgenda();
+      } else if (!plan.heads && mins <= LEAVE_HEADS_UP_MIN) {
+        plan.heads = true;
+        calSay("Leave in " + mins + (mins === 1 ? " minute" : " minutes") + " for " + what + ". The drive is " + fmtDur(plan.dur) + " right now.");
+        renderAgenda();
+      }
+    });
+  }
+
+  function calStart() {
+    renderAgenda();
+    if (cal.timer) { window.clearInterval(cal.timer); cal.timer = null; }
+    if (!calOn()) { return; }
+    calRefresh(true);
+    cal.timer = window.setInterval(function () {
+      if (document.visibilityState !== "visible") { return; }
+      calRefresh(false);
+      calTick();
+      renderAgenda();
+    }, 30000);
+  }
+
+  /* Lines for Claude: one event per line, in local time. */
+  function calLines(list) {
+    return list.map(function (e) {
+      var when = e.allDay ? fmtDay(e.start) + ", all day" : fmtDay(e.start) + " " + fmtClock(e.start) + " to " + fmtClock(e.end);
+      return when + ": " + e.title + (e.location ? " @ " + e.location : "") + (e.calendar ? " [" + e.calendar + "]" : "");
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Conversation log                                                    */
   /* ------------------------------------------------------------------ */
 
@@ -945,6 +1196,30 @@
       name: "end_route",
       description: "Stop the current route guidance.",
       input_schema: { type: "object", properties: {} }
+    },
+    {
+      name: "get_calendar",
+      description: "Read the driver's calendar. Use for any question about their schedule, meetings, appointments, or what is next. Returns one event per line with time, title, place and calendar name.",
+      input_schema: {
+        type: "object",
+        properties: {
+          start_date: { type: "string", description: "First day to read, as YYYY-MM-DD in the driver's local time. Leave out for today." },
+          days: { type: "integer", description: "How many days to read, 1 to 14. Leave out for 2." }
+        }
+      }
+    },
+    {
+      name: "drive_time",
+      description: "Get the current drive time and distance with live traffic from where the driver is now to an address or named place, without starting a route. Use for 'how long to get to', 'when should I leave', and whether they will be on time.",
+      input_schema: {
+        type: "object",
+        properties: {
+          destination: { type: "string", description: "A full address, or a place name with its city." },
+          avoid_tolls: { type: "boolean" },
+          avoid_highways: { type: "boolean" }
+        },
+        required: ["destination"]
+      }
     }
   ];
 
@@ -968,13 +1243,22 @@
         arrival: fmtClock(Date.now() + remainingSec() * 1000),
         next_turn: $("nav-text").textContent + " in " + $("nav-dist").textContent,
         avoiding_tolls: nav.avoid.tolls, avoiding_highways: nav.avoid.highways
-      } : "no route running"
+      } : "no route running",
+      calendar: !calOn() ? "not connected" : upcoming().slice(0, 3).map(function (e) {
+        var leave = leaveAt(e);
+        return {
+          when: fmtDay(e.start) + " " + fmtClock(e.start) + " to " + fmtClock(e.end),
+          title: e.title, where: e.location || "no place given",
+          leave_by: leave !== null ? fmtClock(leave) : undefined
+        };
+      })
     };
     return [
       "You are Copilot, a voice assistant running on a dashboard mounted in a vehicle. The person talking to you is driving" + (settings.name ? " and goes by " + settings.name : "") + ".",
       "Your reply is read aloud by a speech synthesizer. Write plain spoken sentences only: no markdown, no lists, no symbols, no emoji, no URLs. Spell out anything a voice would stumble on.",
       "Keep answers short, normally one to three sentences. Lead with the answer. If more detail would help, give the short version and offer the rest.",
       "Never ask the driver to read, type or look at the screen for long. When a place or route is requested, call the matching tool instead of describing how to get there.",
+      "The calendar in the context shows only the next few events. For anything else about the schedule, call get_calendar. For when to leave, call drive_time for the event's place and allow five minutes to park. To drive to an event, call route_to with its place.",
       "Routes run inside this dashboard, which speaks each turn by itself. After starting one, confirm it in a single sentence with the time and arrival, and do not read out the turns. Never tell the driver to open another app for directions.",
       "You cannot see email, calendar, messages or live vehicle data from this dashboard yet. If asked for those, say so in one sentence and offer what you can do.",
       "If the driver describes a warning light or a car problem, explain what it usually means, how urgent it is, and whether it is safe to keep driving. Say plainly when they should pull over.",
@@ -1026,6 +1310,23 @@
         return "The dashboard could not start that route (" + clip(e && e.message, 140) + "). " +
           (fellBack ? "Maps opened with directions instead." : "A button to open it in Maps is on the dashboard instead.");
       });
+    }
+    if (name === "get_calendar") {
+      var from = new Date();
+      from.setHours(0, 0, 0, 0);
+      var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(input.start_date || ""));
+      if (m) { from = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])); }
+      var days = Math.max(1, Math.min(14, parseInt(input.days, 10) || 2));
+      return calFetch(from.getTime(), from.getTime() + days * 86400000).then(function (list) {
+        if (!list.length) { return "Nothing on the calendar from " + fmtDay(from.getTime()) + " for " + days + (days === 1 ? " day." : " days."); }
+        return "It is now " + fmtDay(Date.now()) + " " + fmtClock(Date.now()) + ". Events:\n" + calLines(list).join("\n");
+      }).catch(function (e) { return "The calendar could not be read: " + clip(e && e.message, 160); });
+    }
+    if (name === "drive_time" && input.destination) {
+      return driveTime(String(input.destination), { tolls: !!input.avoid_tolls, highways: !!input.avoid_highways }).then(function (r) {
+        return fmtDur(r.durationSec) + ", " + fmtDist(r.distM) + " with current traffic. Leaving now, arrival is about " +
+          fmtClock(Date.now() + r.durationSec * 1000) + ".";
+      }).catch(function (e) { return "The drive time could not be worked out: " + clip(e && e.message, 160); });
     }
     if (name === "end_route") {
       if (!nav.active) { return Promise.resolve("No route was running."); }
@@ -1107,6 +1408,11 @@
   var started = false;         /* Start drive has been tapped */
 
   var pendingSay = "";
+  /* Lines that arrive while Copilot is busy wait their turn instead of replacing each other. */
+  function sayLater(line) {
+    if (pendingSay.indexOf(line) !== -1) { return; }
+    pendingSay = pendingSay ? pendingSay + " " + line : line;
+  }
 
   /* Says a held alert once nothing else is talking or listening. */
   function flushPending() {
@@ -1614,7 +1920,7 @@
   }
 
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "hidden") { pauseWake(); earStop(); } else { resumeWake(); }
+    if (document.visibilityState === "hidden") { pauseWake(); earStop(); } else { resumeWake(); calRefresh(false); }
   });
 
   /* ------------------------------------------------------------------ */
@@ -1657,6 +1963,10 @@
 
   function fillSettings() {
     $("set-key").value = settings.key;
+    $("set-calurl").value = settings.calurl;
+    $("set-calpass").value = settings.calpass;
+    $("cal-note").textContent = cal.error ? "Last try: " + cal.error
+      : (calOn() && cal.at ? "Connected. Stored on this iPad only." : "Stored on this iPad only.");
     $("set-model").value = settings.model;
     $("set-name").value = settings.name;
     $("set-maps").value = settings.maps;
@@ -1686,6 +1996,8 @@
     settings.wakeword = ($("set-wakeword").value.trim() || "jarvis").toLowerCase();
     settings.persona = $("set-persona").value || "standard";
     settings.gkey = $("set-gkey").value.trim();
+    settings.calurl = $("set-calurl").value.trim();
+    settings.calpass = $("set-calpass").value.trim();
     settings.gvoice = settings.gkey ? ($("set-gvoice").value || "") : "";
   }
   $("open-settings").addEventListener("click", function () { loadVoices(); fillSettings(); openDialog($("dlg-settings")); });
@@ -1706,6 +2018,9 @@
     pauseWake();
     if (useEar()) { earContext(); } else { earStop(); }
     resumeWake();
+    cal.at = 0; cal.error = "";
+    if (calOn() && !calUrlOk(settings.calurl)) { addMsg("note", "The calendar link is not a Web app URL ending in /exec. Check it in Settings."); }
+    if (started) { calStart(); } else { renderAgenda(); }
   });
   $("test-voice").addEventListener("click", function () {
     unlockAudio();
@@ -1751,6 +2066,7 @@
     holdScreen();
     unlockAudio();
     if (useEar()) { earContext(); }
+    calStart();
     startLocation();
     loadMap();
     /* The first spoken line must come from a tap. This one unlocks every later alert. */

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval' https://*.googleapis.com https://*.gstatic.com *.google.com https://*.ggpht.com *.googleusercontent.com blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' https://*.googleapis.com https://*.gstatic.com *.google.com *.googleusercontent.com data: blob:; font-src https://fonts.gstatic.com; media-src 'self' blob: data:; worker-src blob:; frame-src *.google.com; manifest-src 'self'; connect-src 'self' https://api.anthropic.com https://api.weather.gov https://*.googleapis.com *.google.com https://*.gstatic.com data: blob:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval' https://*.googleapis.com https://*.gstatic.com *.google.com https://*.ggpht.com *.googleusercontent.com blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' https://*.googleapis.com https://*.gstatic.com *.google.com *.googleusercontent.com data: blob:; font-src https://fonts.gstatic.com; media-src 'self' blob: data:; worker-src blob:; frame-src *.google.com; manifest-src 'self'; connect-src 'self' https://script.googleusercontent.com https://api.anthropic.com https://api.weather.gov https://*.googleapis.com *.google.com https://*.gstatic.com data: blob:; base-uri 'none'; form-action 'none'">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Copilot">
@@ -88,6 +88,11 @@
     </div>
     <p class="wx-next" id="wx-next"></p>
     <div class="alerts" id="alerts"></div>
+  </section>
+
+  <section class="agenda" id="agenda" aria-label="Calendar" hidden>
+    <ul class="agenda-list" id="agenda-list"></ul>
+    <p class="agenda-note" id="agenda-note" hidden></p>
   </section>
 
   <nav class="signs" aria-label="Quick routes">
@@ -209,6 +214,16 @@
     <label class="field">Google key
       <input type="password" id="set-gkey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza...">
       <span class="fine">One key turns on the live map and the British voices. Stored on this iPad only.</span>
+    </label>
+
+    <label class="field">Calendar link
+      <input type="url" id="set-calurl" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://script.google.com/macros/s/.../exec">
+      <span class="fine">The Web app URL of your calendar bridge. Turns on the agenda and time-to-leave alerts.</span>
+    </label>
+
+    <label class="field">Calendar passcode
+      <input type="password" id="set-calpass" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <span class="fine" id="cal-note">Stored on this iPad only.</span>
     </label>
 
     <label class="field">Copilot voice
