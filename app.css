@@ -122,6 +122,22 @@ body:not(.moving) .strip-wx, body:not(.moving) .strip-next { display: none; }
 .chip[data-state="weak"] { border-color: var(--warn); color: var(--warn); }
 .chip[data-state="bad"] { border-color: var(--stop); color: var(--stop); }
 
+/* ---------- Heads-up card ---------- */
+
+.heads-row { position: absolute; left: 0; right: 0; top: calc(env(safe-area-inset-top) + 70px); z-index: 3; display: flex; justify-content: center; padding: 0 12px; pointer-events: none; }
+.heads { pointer-events: auto; display: flex; align-items: center; gap: 12px; max-width: min(620px, 100%); padding: 10px 10px 10px 18px; background: var(--drawer); border: 1px solid var(--accent); animation: drop 0.25s ease-out; }
+.heads-text { display: flex; flex-direction: column; min-width: 0; }
+.heads-title { font: 700 21px/1.2 var(--num); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.heads-sub { color: var(--dim); font-size: 15px; }
+.heads .pill-btn { min-width: 110px; font-size: 19px; background: var(--accent); color: var(--ground); }
+@keyframes drop { from { transform: translateY(-16px); opacity: 0; } to { transform: none; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .heads { animation: none; } }
+
+.mail-list { display: grid; }
+.mail-item button { width: 100%; display: grid; gap: 1px; text-align: left; padding: 10px 0; background: transparent; border: 0; border-bottom: 1px solid var(--line); }
+.mail-from { font-weight: 700; }
+.mail-sub { color: var(--dim); font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
 /* ---------- Middle: turn card, cards when parked, map controls ---------- */
 
 .mid { flex: 1; min-height: 0; display: flex; justify-content: space-between; gap: 12px; padding: 14px 20px 8px; }
@@ -173,16 +189,15 @@ body:not(.has-map) .map-ctl { visibility: hidden; }
 .caption-who { color: var(--accent); font-weight: 600; font-size: 14px; }
 .caption-text { font-size: 19px; line-height: 1.3; text-align: center; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
 .caption[data-kind="note"] .caption-who, .caption[data-kind="note"] .caption-text { color: var(--warn); }
-.beam { display: flex; align-items: center; justify-content: center; gap: 4px; width: 320px; max-width: 100%; height: 22px; }
-.beam i { width: 11px; height: 2px; background: var(--accent); transform-origin: center; }
-.beam[data-state="listening"] i { animation: ripple 0.9s ease-in-out infinite; }
-.beam[data-state="speaking"] i { animation: ripple 0.5s ease-in-out infinite; }
-.beam[data-state="thinking"] i { animation: glow 1.2s ease-in-out infinite; }
+/* The voice line: a short still rule that only moves while Copilot is speaking. */
+.beam { display: flex; align-items: center; justify-content: center; gap: 3px; height: 12px; }
+.beam i { width: 6px; height: 2px; background: var(--accent); opacity: 0.35; transform-origin: center; }
+.beam i:nth-child(n+12) { display: none; }
+.beam[data-state="speaking"] i { opacity: 1; animation: ripple 0.55s ease-in-out infinite; }
 .beam i:nth-child(3n) { animation-delay: -0.3s; }
-.beam i:nth-child(3n+1) { animation-delay: -0.6s; }
+.beam i:nth-child(3n+1) { animation-delay: -0.45s; }
 .beam i:nth-child(4n) { animation-delay: -0.15s; }
-@keyframes ripple { 0%, 100% { transform: scaleY(1); } 50% { transform: scaleY(9); } }
-@keyframes glow { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }
+@keyframes ripple { 0%, 100% { transform: scaleY(1); } 50% { transform: scaleY(4); } }
 @media (prefers-reduced-motion: reduce) { .beam i { animation: none !important; } }
 body.moving .caption.rest .caption-who, body.moving .caption.rest .caption-text { display: none; }
 body.moving .caption.rest { background: transparent; }

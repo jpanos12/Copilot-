@@ -38,6 +38,11 @@ function setup() {
     if (t.getHandlerFunction() === "watch") { ScriptApp.deleteTrigger(t); }
   });
   ScriptApp.newTrigger("watch").timeBased().everyMinutes(5).create();
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === "digest") { ScriptApp.deleteTrigger(t); }
+  });
+  ScriptApp.newTrigger("digest").timeBased().everyDays(1).atHour(18).create();
+  Logger.log("Unread mail visible: " + GmailApp.getInboxUnreadCount());
   if (!p.getProperty("NOTIFY_TO")) { p.setProperty("NOTIFY_TO", Session.getEffectiveUser().getEmail()); }
   var book = memoryBook_();
   Logger.log("Ready. Calendar found: " + name);
@@ -97,7 +102,8 @@ function handle_(req) {
     Object.keys(MEMORY_TABS).forEach(function (key) {
       var sh = book.getSheetByName(MEMORY_TABS[key][0]);
       var last = sh ? sh.getLastRow() : 0;
-      tabs[key] = last > 1 ? sh.getRange(2, 1, Math.min(last - 1, MAX_MEMORY_ROWS), 3).getDisplayValues()
+      var from = last > 1 ? Math.max(2, last - MAX_MEMORY_ROWS + 1) : 2;
+      tabs[key] = last > 1 ? sh.getRange(from, 1, last - from + 1, key === "notes" ? 5 : 3).getDisplayValues()
         .filter(function (r) { return String(r[0]).trim() !== ""; }) : [];
     });
     return { ok: true, tabs: tabs, url: book.getUrl() };
@@ -126,6 +132,80 @@ function handle_(req) {
     if (!title) { return { ok: false, error: "A title is needed." }; }
     var made = CalendarApp.getDefaultCalendar().createEvent(title, start, end, req.location ? { location: String(req.location) } : {});
     return { ok: true, id: made.getId() };
+  }
+  if (req.action === "log") {
+    var kind = String(req.type || "note").toLowerCase();
+    if (LOG_TYPES.indexOf(kind) === -1) { return { ok: false, error: "Unknown log type." }; }
+    var what = String(req.title || "").trim();
+    if (!what) { return { ok: false, error: "A title is needed." }; }
+    logSheet_().appendRow([safeCell_(what), safeCell_(req.text), safeCell_(req.extra), kind, stamp_(new Date())]);
+    return { ok: true };
+  }
+  if (req.action === "log_done") {
+    var sh2 = logSheet_(), last2 = sh2.getLastRow(), want = String(req.title || "").trim().toLowerCase();
+    var rows2 = last2 > 1 ? sh2.getRange(2, 1, last2 - 1, 4).getDisplayValues() : [];
+    for (var i2 = rows2.length - 1; i2 >= 0; i2--) {
+      if (rows2[i2][3] === String(req.type) && String(rows2[i2][0]).trim().toLowerCase() === want) {
+        sh2.getRange(i2 + 2, 4).setValue("done");
+        return { ok: true };
+      }
+    }
+    return { ok: false, error: "Nothing open under that name." };
+  }
+  if (req.action === "rsvp") {
+    var found = findEvent_(String(req.id || ""));
+    if (!found) { return { ok: false, error: "That event was not found." }; }
+    var map = { yes: CalendarApp.GuestStatus.YES, no: CalendarApp.GuestStatus.NO, maybe: CalendarApp.GuestStatus.MAYBE };
+    if (!map[req.answer]) { return { ok: false, error: "Answer yes, no or maybe." }; }
+    found.setMyStatus(map[req.answer]);
+    return { ok: true };
+  }
+  if (req.action === "mail") {
+    return { ok: true, mail: listMail_() };
+  }
+  if (req.action === "mail_read") {
+    var th = GmailApp.getThreadById(String(req.id || ""));
+    if (!th) { return { ok: false, error: "That email was not found." }; }
+    var msgs = th.getMessages(), m = msgs[msgs.length - 1];
+    if (req.mark) { th.markRead(); }
+    return { ok: true, from: m.getFrom(), subject: th.getFirstMessageSubject(), when: m.getDate().getTime(),
+      body: String(m.getPlainBody() || "").replace(/\n{3,}/g, "\n\n").slice(0, 3500), count: msgs.length };
+  }
+  if (req.action === "mail_reply" || req.action === "mail_draft") {
+    var th2 = GmailApp.getThreadById(String(req.id || ""));
+    var text = String(req.text || "").trim();
+    if (!th2) { return { ok: false, error: "That email was not found." }; }
+    if (!text) { return { ok: false, error: "There is nothing to send." }; }
+    if (req.action === "mail_draft") { th2.createDraftReply(text.slice(0, 5000)); return { ok: true, draft: true }; }
+    th2.reply(text.slice(0, 5000));
+    th2.markRead();
+    return { ok: true, sent: true };
+  }
+  if (req.action === "tell_guests") {
+    var ev2 = findEvent_(String(req.id || "")), msg = String(req.text || "").trim();
+    if (!ev2) { return { ok: false, error: "That event was not found." }; }
+    if (!msg) { return { ok: false, error: "There is nothing to send." }; }
+    var me = Session.getEffectiveUser().getEmail().toLowerCase();
+    var to2 = guests_(ev2).map(function (g) { return g.email; }).filter(function (a) { return a.toLowerCase() !== me; });
+    if (!to2.length) { return { ok: false, error: "That event has no other guests to tell." }; }
+    GmailApp.sendEmail(to2.slice(0, 20).join(","), ev2.getTitle() || "Our meeting", msg.slice(0, 2000));
+    return { ok: true, told: to2.length };
+  }
+  if (req.action === "brief") {
+    var ev3 = findEvent_(String(req.id || ""));
+    if (!ev3) { return { ok: false, error: "That event was not found." }; }
+    var me3 = Session.getEffectiveUser().getEmail().toLowerCase();
+    var who = guests_(ev3).filter(function (g) { return g.email.toLowerCase() !== me3; }).slice(0, 4);
+    return { ok: true, title: ev3.getTitle(), desc: plain_(ev3.getDescription(), 1500), guests: who.map(function (g) {
+      var threads = [];
+      try {
+        threads = GmailApp.search("from:" + g.email + " newer_than:45d", 0, 3).map(function (t) {
+          var ms = t.getMessages(), lastMsg = ms[ms.length - 1];
+          return { subject: t.getFirstMessageSubject(), when: lastMsg.getDate().getTime(), snippet: String(lastMsg.getPlainBody() || "").replace(/\s+/g, " ").slice(0, 260) };
+        });
+      } catch (err) { threads = []; }
+      return { name: g.name, email: g.email, recent: threads };
+    }) };
   }
   if (req.action === "ping") {
     return { ok: true, calendars: shownCalendars_().map(function (c) { return c.getName(); }), notify: p.getProperty("NOTIFY_TO") || "" };
@@ -206,7 +286,7 @@ function listEvents_(from, to) {
   if (isNaN(from.getTime()) || isNaN(to.getTime()) || to <= from) { throw new Error("Bad date range."); }
   var limit = new Date(from.getTime() + MAX_DAYS * 86400000);
   if (to > limit) { to = limit; }
-  var seen = {}, list = [];
+  var seen = {}, list = [], meet = meetLinks_(from, to);
   shownCalendars_().forEach(function (cal) {
     cal.getEvents(from, to).forEach(function (ev) {
       if (ev.getMyStatus() === CalendarApp.GuestStatus.NO) { return; }
@@ -221,12 +301,113 @@ function listEvents_(from, to) {
         end: ev.getEndTime().getTime(),
         allDay: ev.isAllDayEvent(),
         location: ev.getLocation() || "",
-        calendar: cal.getName()
+        calendar: cal.getName(),
+        desc: plain_(ev.getDescription(), 1500),
+        status: String(ev.getMyStatus() || ""),
+        guests: guests_(ev).slice(0, 10),
+        link: meet[String(ev.getId())] || ""
       });
     });
   });
   list.sort(function (a, b) { return a.start - b.start; });
   return list.slice(0, MAX_EVENTS);
+}
+
+function plain_(html, max) {
+  return String(html || "").replace(/<br\s*\/?>/gi, "\n").replace(/<\/(p|div|li)>/gi, "\n").replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/[ \t]+/g, " ").trim().slice(0, max);
+}
+
+function guests_(ev) {
+  var list = [];
+  try {
+    ev.getGuestList(true).forEach(function (g) { list.push({ name: g.getName() || "", email: g.getEmail() || "" }); });
+  } catch (err) { /* some calendars hide guests */ }
+  return list.filter(function (g) { return g.email; });
+}
+
+/* Google Meet links are not in the event text, so they are read from the calendar service.
+   Best effort: if it is refused, events simply come back without one. */
+function meetLinks_(from, to) {
+  var out = {};
+  try {
+    var cache = CacheService.getScriptCache(), key = "meet:" + Math.floor(from.getTime() / 300000) + ":" + Math.floor(to.getTime() / 300000);
+    var hit = cache.get(key);
+    if (hit) { return JSON.parse(hit); }
+    var url = "https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&maxResults=100" +
+      "&fields=items(iCalUID,hangoutLink)&timeMin=" + encodeURIComponent(from.toISOString()) + "&timeMax=" + encodeURIComponent(to.toISOString());
+    var res = UrlFetchApp.fetch(url, { headers: { Authorization: "Bearer " + ScriptApp.getOAuthToken() }, muteHttpExceptions: true });
+    if (res.getResponseCode() === 200) {
+      (JSON.parse(res.getContentText()).items || []).forEach(function (it) { if (it.hangoutLink) { out[it.iCalUID] = it.hangoutLink; } });
+      cache.put(key, JSON.stringify(out), 300);
+    }
+  } catch (err) { /* no Meet links this time */ }
+  return out;
+}
+
+/* Finds one event again from the id Copilot was given: the calendar's id, a colon, the start time. */
+function findEvent_(key) {
+  var cut = key.lastIndexOf(":"), start = Number(key.slice(cut + 1)), id = key.slice(0, cut), hit = null;
+  if (cut < 1 || !isFinite(start)) { return null; }
+  shownCalendars_().forEach(function (cal) {
+    if (hit) { return; }
+    cal.getEvents(new Date(start - 60000), new Date(start + 60000)).forEach(function (ev) {
+      if (!hit && ev.getId() === id && ev.getStartTime().getTime() === start) { hit = ev; }
+    });
+  });
+  return hit;
+}
+
+/* ---------- The log: one hidden tab for everything Copilot captures ---------- */
+
+var LOG_TYPES = ["note", "call", "task", "reminder", "trip", "parking", "talk"];
+
+function stamp_(d) { return Utilities.formatDate(d, Session.getScriptTimeZone(), "yyyy-MM-dd HH:mm"); }
+
+function logSheet_() {
+  var sh = memoryBook_().getSheetByName(MEMORY_TABS.notes[0]);
+  if (String(sh.getRange(1, 4).getValue()) !== "Type") {
+    sh.getRange(1, 4, 1, 2).setValues([["Type", "When"]]).setFontWeight("bold");
+  }
+  if (!props_().getProperty("LOG_HIDDEN")) {
+    try { sh.hideSheet(); } catch (err) { /* stays visible */ }
+    props_().setProperty("LOG_HIDDEN", "1");
+  }
+  return sh;
+}
+
+/* ---------- Mail ---------- */
+
+function listMail_() {
+  return GmailApp.search("in:inbox is:unread newer_than:1d", 0, 15).map(function (t) {
+    var ms = t.getMessages(), m = ms[ms.length - 1];
+    return {
+      id: t.getId(), from: m.getFrom(), subject: t.getFirstMessageSubject() || "(no subject)", when: m.getDate().getTime(),
+      important: t.isImportant(), snippet: String(m.getPlainBody() || "").replace(/\s+/g, " ").slice(0, 200)
+    };
+  });
+}
+
+/* ---------- The evening email: everything captured today ---------- */
+
+function digest() {
+  if (props_().getProperty("NOTIFY_TO") === "off") { return; }
+  var sh = logSheet_(), last = sh.getLastRow();
+  if (last < 2) { return; }
+  var today = stamp_(new Date()).slice(0, 10);
+  var names = { call: "Calls", task: "To do", note: "Notes", reminder: "Reminders still open", trip: "Drives", parking: "Parked" };
+  var groups = {};
+  sh.getRange(2, 1, last - 1, 5).getDisplayValues().forEach(function (r) {
+    var open = r[3] === "reminder";
+    if (!names[r[3]] || (!open && String(r[4]).slice(0, 10) !== today)) { return; }
+    (groups[r[3]] = groups[r[3]] || []).push("- " + r[0] + (r[1] ? ": " + r[1] : "") + (r[2] ? " (" + r[2] + ")" : ""));
+  });
+  var body = Object.keys(names).filter(function (k) { return groups[k]; }).map(function (k) {
+    return names[k] + "\n" + groups[k].join("\n");
+  }).join("\n\n");
+  if (!body) { return; }
+  /* Always to your own inbox: it is too long for a text message address. */
+  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), "Copilot: today's captures", body);
 }
 
 /* ---------- Leave alerts while the car is parked ---------- */

@@ -13,6 +13,10 @@ The map fills the screen. A strip along the top and one along the bottom carry t
 
 Fonts in `fonts/` are Barlow and Chakra Petch, under the SIL Open Font License. See `fonts/NOTICE.md`.
 
+## The day
+
+Three minutes before anything on today's calendar, Copilot gives a heads-up and drops a card with a Join, Dial in or Call button. After a call it asks what to keep. Unread email is announced by sender and read on request. Replies and messages to event guests are read back and need a spoken yes before they go, and that check is done in code. Everything captured goes to the Notes tab of the memory sheet, which the bridge hides, and is emailed each evening.
+
 ## Wake word
 
 On iPad, "Hey Jarvis" is heard on the device by the files in `wake/`. See `wake/NOTICE.md` for their licenses (personal, non-commercial use).

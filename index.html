@@ -12,10 +12,10 @@
 <meta name="robots" content="noindex">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="app.css?v=5.0">
+<link rel="stylesheet" href="app.css?v=5.1">
 <title>Copilot</title>
 </head>
-<body data-version="5.0">
+<body data-version="5.1">
 
 <!-- Start screen: one tap unlocks voice, location and the wake lock -->
 <div class="start" id="start">
@@ -64,6 +64,19 @@
       </button>
     </div>
   </header>
+
+  <!-- Heads-up: drops down three minutes before something on today's calendar. -->
+  <div class="heads-row">
+    <section class="heads card-cut" id="heads" aria-live="polite" hidden>
+      <div class="heads-text">
+        <span class="heads-title" id="heads-title"></span>
+        <span class="heads-sub" id="heads-sub"></span>
+      </div>
+      <a class="pill-btn go" id="heads-go" href="#" target="_blank" rel="noopener" hidden>Join</a>
+      <button class="pill-btn go" id="heads-note" type="button" hidden>Capture</button>
+      <button class="icon-btn" id="heads-close" type="button" aria-label="Dismiss"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    </section>
+  </div>
 
   <div class="mid">
     <div class="left">
@@ -173,6 +186,8 @@
       <div class="alerts" id="today-alerts"></div>
       <ul class="agenda-list" id="today-list"></ul>
       <p class="fine" id="today-note"></p>
+      <h3 id="mail-head" hidden>Unread email</h3>
+      <ul class="mail-list" id="mail-list"></ul>
     </section>
     <section class="tab" id="tab-talk" hidden>
       <div class="log" id="log" aria-live="polite">
@@ -204,6 +219,11 @@
         <li>Remember that the gate code is in my notes.</li>
         <li>Zoom out. Show the whole route. Recenter.</li>
         <li>Switch to night mode.</li>
+        <li>Any email? Read the first one. Reply that I will call at four.</li>
+        <li>Brief me on my next call.</li>
+        <li>Call note: we agreed on Friday.</li>
+        <li>Remind me to grab the package when I get home.</li>
+        <li>Passenger mode on.</li>
       </ul>
     </section>
   </div>
@@ -383,6 +403,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=5.0"></script>
+<script src="app.js?v=5.1"></script>
 </body>
 </html>
