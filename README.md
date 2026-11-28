@@ -19,7 +19,7 @@ Three minutes before anything on today's calendar, Copilot gives a heads-up and 
 
 ## The truck's books
 
-Drives are logged by themselves when the truck parks. Copilot also remembers the parked spot, counts fuel range and the odometer by miles driven, warns of Chicago speed and red-light cameras from the city's public lists, and learns how long regular drives usually take. Texts and finished calls can be sent in by a Shortcut on the phone using a relay key that can add to the feed and read nothing. Split screen runs through Shortcuts named "Copilot Split Messages" (and Mail, Zoom, Chrome, Safari, Calendar) and "Copilot Full".
+Drives are logged by themselves when the truck parks. Copilot also remembers the parked spot, counts fuel range and the odometer by miles driven, warns of Chicago speed and red-light cameras from the city's public lists, and learns how long regular drives usually take. A small relay on the Mac (`relay/relay.py`, standard library only) reports texts from people in the People tab and finished calls, and carries out three requests from Copilot: read a conversation, send a text after a spoken yes, and fetch a web page for the side panel. It pairs itself with a key it makes up, and that key can only add to the feed and answer requests.
 
 ## Wake word
 

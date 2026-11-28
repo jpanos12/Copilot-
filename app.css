@@ -133,8 +133,10 @@ body:not(.moving) .strip-wx, body:not(.moving) .strip-next { display: none; }
 @keyframes drop { from { transform: translateY(-16px); opacity: 0; } to { transform: none; opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .heads { animation: none; } }
 
-.lab { display: grid; gap: 8px; }
-.lab-key { min-height: 46px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 0; background: var(--ground); color: var(--text); font-size: 14px; user-select: all; -webkit-user-select: all; }
+.view-body { display: flex; flex-direction: column; gap: 10px; }
+.view-line { max-width: 92%; padding: 8px 12px; border: 1px solid var(--line); font-size: 17px; line-height: 1.35; align-self: flex-start; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.view-me { align-self: flex-end; border-color: var(--accent); }
+.view-dim { border: 0; padding: 0; color: var(--dim); font-weight: 700; }
 .mail-list { display: grid; }
 .mail-item button { width: 100%; display: grid; gap: 1px; text-align: left; padding: 10px 0; background: transparent; border: 0; border-bottom: 1px solid var(--line); }
 .mail-from { font-weight: 700; }

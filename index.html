@@ -12,10 +12,10 @@
 <meta name="robots" content="noindex">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="app.css?v=5.2">
+<link rel="stylesheet" href="app.css?v=5.3">
 <title>Copilot</title>
 </head>
-<body data-version="5.2">
+<body data-version="5.3">
 
 <!-- Start screen: one tap unlocks voice, location and the wake lock -->
 <div class="start" id="start">
@@ -202,6 +202,9 @@
       <p>Adapter not connected. Tire pressure, fuel, battery and warning codes show here once it is plugged in.</p>
       <button class="pill-btn" type="button" id="open-vehicle">Set up adapter</button>
     </section>
+    <section class="tab" id="tab-view" hidden>
+      <div class="view-body" id="view-body"></div>
+    </section>
     <section class="tab" id="tab-more" hidden>
       <div class="seg" role="group" aria-label="Display mode">
         <button type="button" data-mode="auto">Auto</button>
@@ -209,14 +212,7 @@
         <button type="button" data-mode="night">Night</button>
       </div>
       <button class="pill-btn" type="button" id="open-settings">Settings and keys</button>
-      <h3>Set-up</h3>
-      <div class="lab">
-        <button class="pill-btn" type="button" id="lab-split">Test split screen</button>
-        <button class="pill-btn" type="button" id="lab-full">Back to full screen</button>
-        <button class="pill-btn" type="button" id="lab-key">Show relay key</button>
-      </div>
-      <input class="lab-key" id="lab-keyval" type="text" readonly hidden aria-label="Relay key">
-      <p class="fine" id="lab-note"></p>
+      <p class="fine" id="relay-note">Mac relay: not connected yet.</p>
       <h3>Things you can say</h3>
       <ul class="say">
         <li>Take me home.</li>
@@ -237,7 +233,8 @@
         <li>Put my stops in the best order.</li>
         <li>Send my ETA to Sam.</li>
         <li>Save a routine called heading home.</li>
-        <li>Open Messages next to you. Close the split.</li>
+        <li>What did Sam text me? Tell him I am ten minutes out.</li>
+        <li>Open that page on the side.</li>
       </ul>
     </section>
   </div>
@@ -417,6 +414,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=5.2"></script>
+<script src="app.js?v=5.3"></script>
 </body>
 </html>

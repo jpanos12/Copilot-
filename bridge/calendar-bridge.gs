@@ -57,6 +57,13 @@ function unpair() {
   Logger.log("Unpaired. Save Copilot Settings again to pair.");
 }
 
+/* Run this to disconnect the relay on the Mac, for example before moving it to another computer. */
+function unrelay() {
+  var p = props_();
+  ["RELAY_KEY", "JOBS", "FEED", "RELAY_SEEN"].forEach(function (k) { p.deleteProperty(k); });
+  Logger.log("Relay disconnected.");
+}
+
 function testAlert() {
   notify_("Copilot test: leave alerts will arrive like this.");
   Logger.log("Sent to: " + props_().getProperty("NOTIFY_TO"));
@@ -82,17 +89,44 @@ function handle_(req) {
   var pass = p.getProperty("PASSCODE");
   var given = String(req.pass || "");
 
-  /* Texts and finished calls, sent in by a Shortcut on the phone or a relay on the Mac.
-     They hold their own key, which can only add to the feed and read nothing. */
-  if (req.action === "push") {
+  /* The relay on the Mac. It pairs itself once with a key it makes up, and that key can only
+     add texts and calls to the feed, pick up what Copilot asked it to do, and answer. */
+  if (req.action === "relay_pair") {
+    var nk = String(req.key || "");
+    if (nk.length < 32) { return { ok: false, error: "The relay key is too short." }; }
+    if (p.getProperty("RELAY_KEY") && p.getProperty("RELAY_KEY") !== nk) { return { ok: false, error: "A relay is already paired. Run unrelay in the script editor first." }; }
+    p.setProperty("RELAY_KEY", nk);
+    return { ok: true };
+  }
+  if (req.action === "relay_sync") {
     var rk = p.getProperty("RELAY_KEY");
     if (!rk || String(req.key || "") !== rk) { return { ok: false, error: "Wrong relay key." }; }
-    var kindIn = req.kind === "call" ? "call" : "text";
-    var feed = JSON.parse(p.getProperty("FEED") || "[]");
-    feed.push({ id: Date.now() + ":" + Math.floor(Math.random() * 1000), at: Date.now(), kind: kindIn,
-      from: String(req.from || "").slice(0, 60), text: String(req.text || "").slice(0, 300) });
-    p.setProperty("FEED", JSON.stringify(feed.slice(-20)));
-    return { ok: true };
+    var lock = LockService.getScriptLock();
+    lock.waitLock(8000);
+    try {
+      var feed = JSON.parse(p.getProperty("FEED") || "[]");
+      (Array.isArray(req.items) ? req.items : []).slice(0, 10).forEach(function (it) {
+        feed.push({ id: Date.now() + ":" + Math.floor(Math.random() * 100000), at: Date.now(), kind: it.kind === "call" ? "call" : "text",
+          from: String(it.from || "").slice(0, 60), text: String(it.text || "").slice(0, 400) });
+      });
+      p.setProperty("FEED", JSON.stringify(feed.slice(-20)));
+      var jobs = JSON.parse(p.getProperty("JOBS") || "[]");
+      (Array.isArray(req.answers) ? req.answers : []).slice(0, 5).forEach(function (a) {
+        var id = String(a.id || "");
+        if (!jobs.some(function (j) { return j.id === id; })) { return; }
+        jobs = jobs.filter(function (j) { return j.id !== id; });
+        p.setProperty("ANS_" + id, JSON.stringify(a.data === undefined ? null : a.data).slice(0, 8500));
+      });
+      jobs = jobs.filter(function (j) { return Date.now() - j.at < 120000; });
+      p.setProperty("JOBS", JSON.stringify(jobs));
+      p.setProperty("RELAY_SEEN", String(Date.now()));
+      var out = { ok: true, jobs: jobs, active: Date.now() - Number(p.getProperty("COPILOT_SEEN") || 0) < 150000 };
+      if (req.people) {   /* asked for now and then, because opening the sheet is slow */
+        var ppl = memoryBook_().getSheetByName(MEMORY_TABS.people[0]), lastP = ppl.getLastRow();
+        out.people = lastP > 1 ? ppl.getRange(2, 1, lastP - 1, 1).getDisplayValues().map(function (r) { return String(r[0]).trim(); }).filter(String) : [];
+      }
+      return out;
+    } finally { lock.releaseLock(); }
   }
 
   if (req.action === "pair") {
@@ -165,14 +199,34 @@ function handle_(req) {
     }
     return { ok: false, error: "Nothing open under that name." };
   }
-  if (req.action === "relay_key") {
-    var key2 = p.getProperty("RELAY_KEY");
-    if (!key2 || req.fresh) { key2 = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, "").slice(0, 40); p.setProperty("RELAY_KEY", key2); }
-    return { ok: true, key: key2 };
-  }
   if (req.action === "feed") {
     var since = Number(req.since) || 0;
-    return { ok: true, items: JSON.parse(p.getProperty("FEED") || "[]").filter(function (f) { return f.at > since; }) };
+    p.setProperty("COPILOT_SEEN", String(Date.now()));
+    return { ok: true, relay: Number(p.getProperty("RELAY_SEEN") || 0),
+      items: JSON.parse(p.getProperty("FEED") || "[]").filter(function (f) { return f.at > since; }) };
+  }
+  /* Something for the Mac to do: read a thread, send a text, fetch a page. Copilot asks, then collects the answer. */
+  if (req.action === "job") {
+    var kinds = ["thread", "send", "web"], jk = String(req.kind || "");
+    if (kinds.indexOf(jk) === -1) { return { ok: false, error: "Unknown job." }; }
+    if (!p.getProperty("RELAY_KEY")) { return { ok: false, error: "The Mac relay is not connected." }; }
+    var lock2 = LockService.getScriptLock();
+    lock2.waitLock(8000);
+    try {
+      var list = JSON.parse(p.getProperty("JOBS") || "[]").filter(function (j) { return Date.now() - j.at < 120000; });
+      var jid = Utilities.getUuid().slice(0, 8);
+      list.push({ id: jid, at: Date.now(), kind: jk, who: String(req.who || "").slice(0, 80), text: String(req.text || "").slice(0, 1000), url: String(req.url || "").slice(0, 500) });
+      p.setProperty("JOBS", JSON.stringify(list.slice(-8)));
+      p.setProperty("COPILOT_SEEN", String(Date.now()));
+      return { ok: true, id: jid };
+    } finally { lock2.releaseLock(); }
+  }
+  if (req.action === "job_result") {
+    var key3 = "ANS_" + String(req.id || "").replace(/[^\w-]/g, "");
+    var got = p.getProperty(key3);
+    if (got === null) { return { ok: true, ready: false }; }
+    p.deleteProperty(key3);
+    return { ok: true, ready: true, data: JSON.parse(got) };
   }
   if (req.action === "send_note") {
     /* Only to an address that is already written in the People tab. */
