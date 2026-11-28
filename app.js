@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "4.1";
+  var VERSION = "5.0";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -17,7 +17,7 @@
     wake: false, wakeword: "jarvis",
     gkey: "", gvoice: "", persona: "standard",
     calurl: "", calpass: "", calnotify: "",
-    converse: true, web: false, brain: 0
+    converse: true, web: false, brain: 0, theme: "auto"
   };
   var store = {
     get: function (k, fallback) {
@@ -268,6 +268,7 @@
       speaking = false;
       $("quiet").hidden = true;
       if (talkState === "speaking") { setTalk("idle"); }
+      else if (talkState === "idle") { $("beam").setAttribute("data-state", "idle"); }
       resumeWake();
       done();
       flushPending();
@@ -276,6 +277,7 @@
     stopSound();
     speaking = true;
     $("quiet").hidden = false;
+    if (talkState === "idle") { $("beam").setAttribute("data-state", "speaking"); }
 
     var gkey = opts.gkey !== undefined ? opts.gkey : settings.gkey;
     var gvoice = opts.gvoice !== undefined ? opts.gvoice : settings.gvoice;
@@ -431,6 +433,7 @@
     if (typeof c.heading === "number" && !isNaN(c.heading) && c.heading >= 0 && (speed === null || speed > 1.5)) { pos.heading = c.heading; }
 
     gpsHealth();
+    motion();
     followMap(false);
     navTick();
     calTick();
@@ -494,7 +497,10 @@
   /* Live map (Google Maps), drawn behind the dashboard                  */
   /* ------------------------------------------------------------------ */
 
-  var map = { obj: null, loading: false, failed: false, lastMove: 0 };
+  var map = { obj: null, loading: false, failed: false, lastMove: 0, free: false, freeAt: 0, bias: 0, pin: null };
+  var panel = { tab: "", timer: 0 };
+  var captionTimer = 0;
+  var rolling = false, slowSince = 0, sunChecked = false;
 
   function mapFailed(msg) {
     map.failed = true;
@@ -538,13 +544,25 @@
         zoom: has ? 16 : 4,
         heading: 0, tilt: 45,
         mapId: "DEMO_MAP_ID",
-        disableDefaultUI: true, gestureHandling: "none",
-        keyboardShortcuts: false, clickableIcons: false, isFractionalZoomEnabled: true
+        disableDefaultUI: true, gestureHandling: "greedy",
+        keyboardShortcuts: false, clickableIcons: true, isFractionalZoomEnabled: true
       };
       if (g.ColorScheme) { opts.colorScheme = g.ColorScheme.DARK; }
       if (g.RenderingType) { opts.renderingType = g.RenderingType.VECTOR; }
       map.obj = new g.Map($("map"), opts);
       try { new g.TrafficLayer().setMap(map.obj); } catch (e) { /* traffic is optional */ }
+      /* A touch on the map hands it to the driver: pinch, drag and look around like any map. */
+      ["pointerdown", "wheel", "touchstart"].forEach(function (ev) {
+        $("map").addEventListener(ev, function () { mapFree(); }, { passive: true, capture: true });
+      });
+      /* A tap on a named place opens it in the side panel. */
+      try {
+        if (map.obj.addListener) {
+          map.obj.addListener("click", function (ev) {
+            if (ev && ev.placeId) { if (ev.stop) { ev.stop(); } placeLookup(ev.placeId); }
+          });
+        }
+      } catch (e) { /* place taps are optional */ }
       followMap(true);
       drawRoute();
     } catch (e) {
@@ -552,14 +570,17 @@
     }
   }
 
-  /* Keeps the map centred on the truck, nose up, zoomed out as speed rises. */
+  /* Keeps the map centred on the truck, nose up, zoomed out as speed rises. While the driver is
+     looking around the map it is left alone, then it comes back by itself. */
   function followMap(force) {
     if (!map.obj || pos.lat === null) { return; }
+    if (map.free && !force) { truckPin(); return; }
     var now = Date.now();
     if (!force && now - map.lastMove < 900) { return; }
     map.lastMove = now;
     var mph = pos.speed === null ? 0 : pos.speed * 2.23694;
-    var cam = { center: { lat: pos.lat, lng: pos.lon }, zoom: mph > 55 ? 14.5 : mph > 30 ? 15.5 : 16.5, tilt: 45 };
+    var zoom = (mph > 55 ? 14.5 : mph > 30 ? 15.5 : 16.5) + (map.bias || 0);
+    var cam = { center: { lat: pos.lat, lng: pos.lon }, zoom: Math.max(4, Math.min(20, zoom)), tilt: 45 };
     if (pos.heading !== null) { cam.heading = pos.heading; }
     try {
       if (typeof map.obj.moveCamera === "function") { map.obj.moveCamera(cam); }
@@ -567,6 +588,65 @@
     } catch (e) { /* a dropped frame is fine */ }
     $("puck").removeAttribute("hidden");   /* SVG has no .hidden property */
   }
+
+  /* The driver touched the map. Stop following, show Recenter, and mark the truck with a pin,
+     because the fixed arrow in the middle of the screen no longer points at it. */
+  function mapFree() {
+    if (!map.obj) { return; }
+    map.freeAt = Date.now();
+    if (map.free) { return; }
+    map.free = true;
+    $("recenter").hidden = false;
+    $("puck").setAttribute("hidden", "");
+    truckPin();
+  }
+  function truckPin() {
+    var g = window.google && window.google.maps;
+    if (!g || !g.Marker || pos.lat === null) { return; }
+    try {
+      if (!map.pin) { map.pin = new g.Marker({ map: map.obj, clickable: false, title: "You are here" }); }
+      map.pin.setPosition({ lat: pos.lat, lng: pos.lon });
+      map.pin.setMap(map.obj);
+    } catch (e) { /* the pin is optional */ }
+  }
+  function mapRecenter() {
+    map.free = false;
+    $("recenter").hidden = true;
+    if (map.pin) { try { map.pin.setMap(null); } catch (e) { /* ignore */ } }
+    followMap(true);
+  }
+  function mapZoom(step) {
+    if (!map.obj) { return; }
+    if (map.free) {
+      try { map.obj.setZoom(Math.max(3, Math.min(21, (map.obj.getZoom() || 15) + step))); } catch (e) { /* ignore */ }
+      map.freeAt = Date.now();
+      return;
+    }
+    map.bias = Math.max(-6, Math.min(3, (map.bias || 0) + step));
+    followMap(true);
+  }
+  /* Pulls back to show the whole route, or the area around the truck when there is none. */
+  function mapOverview() {
+    var g = window.google && window.google.maps;
+    if (!map.obj || !g) { return false; }
+    if (!nav.active || !g.LatLngBounds || !map.obj.fitBounds) { map.bias = -3; mapRecenter(); return true; }
+    try {
+      var box = new g.LatLngBounds();
+      var stride = Math.max(1, Math.floor(nav.path.length / 200));
+      for (var i = 0; i < nav.path.length; i += stride) { box.extend(nav.path[i]); }
+      box.extend(nav.path[nav.path.length - 1]);
+      if (pos.lat !== null) { box.extend({ lat: pos.lat, lng: pos.lon }); }
+      mapFree();
+      if (map.obj.setHeading) { map.obj.setHeading(0); }
+      if (map.obj.setTilt) { map.obj.setTilt(0); }
+      map.obj.fitBounds(box, 70);
+      map.freeAt = Date.now() + 10000;   /* held for about twenty seconds in all */
+      return true;
+    } catch (e) { return false; }
+  }
+  $("recenter").addEventListener("click", mapRecenter);
+  $("zoom-in").addEventListener("click", function () { mapZoom(1); });
+  $("zoom-out").addEventListener("click", function () { mapZoom(-1); });
 
   /* ------------------------------------------------------------------ */
   /* Weather (National Weather Service, no key needed)                   */
@@ -687,15 +767,21 @@
       if (weather.next.length > 1) {
         $("wx-next").textContent = weather.next[1].name + ": " + weather.next[1].text;
       }
-      var box = $("alerts");
-      while (box.firstChild) { box.removeChild(box.firstChild); }
-      weather.alerts.slice(0, 3).forEach(function (a) {
-        var el = document.createElement("div");
-        el.className = "alert";
-        var b = document.createElement("b"); b.textContent = a.event;
-        var s = document.createElement("span"); s.textContent = clip(a.headline, 140);
-        el.appendChild(b); el.appendChild(s);
-        box.appendChild(el);
+      if (weather.now) {
+        $("strip-wx").textContent = weather.now.temp + "\u00b0 " + weather.now.text;
+        $("today-wx").textContent = $("wx-temp").textContent + " " + $("wx-text").textContent + ". " + $("wx-next").textContent;
+      }
+      ["alerts", "today-alerts"].forEach(function (id) {
+        var box = $(id);
+        while (box.firstChild) { box.removeChild(box.firstChild); }
+        weather.alerts.slice(0, 3).forEach(function (a) {
+          var el = document.createElement("div");
+          el.className = "alert";
+          var b = document.createElement("b"); b.textContent = a.event;
+          var s = document.createElement("span"); s.textContent = clip(a.headline, 140);
+          el.appendChild(b); el.appendChild(s);
+          box.appendChild(el);
+        });
       });
     }
   };
@@ -923,7 +1009,7 @@
     if (!map.obj || !nav.active || !g || !g.Polyline) { return; }
     try {
       nav.line = new g.Polyline({
-        path: nav.path, map: map.obj, strokeColor: "#19b37d", strokeOpacity: 0.95, strokeWeight: 8, clickable: false
+        path: nav.path, map: map.obj, strokeColor: "#ffffff", strokeOpacity: 0.95, strokeWeight: 8, clickable: false
       });
     } catch (e) { nav.line = null; }
     if (!g.Marker) { return; }
@@ -937,6 +1023,17 @@
         }));
       } catch (e) { /* pins are optional */ }
     });
+  }
+
+  /* The arrow on the turn card, picked from the wording of the instruction. */
+  function turnArrow(text) {
+    var t = String(text || "").toLowerCase();
+    if (/^arrive|destination/.test(t)) { return "M12 21s-6-5.6-6-10.5a6 6 0 0 1 12 0C18 15.4 12 21 12 21zM12 8.5a2 2 0 1 0 0 4a2 2 0 0 0 0-4z"; }
+    if (/u-turn/.test(t)) { return "M7 20V9a5 5 0 0 1 10 0v6M13 11l4 4l4-4"; }
+    if (/roundabout|traffic circle/.test(t)) { return "M12 7a5 5 0 1 0 5 5M12 3v4M14 5l-2 2l-2-2"; }
+    if (/\bleft\b/.test(t)) { return /slight|keep|merge|ramp|exit/.test(t) ? "M12 20V10L7 5M7 10V5h5" : "M17 20v-8a3 3 0 0 0-3-3H6M10 5L6 9l4 4"; }
+    if (/\bright\b/.test(t)) { return /slight|keep|merge|ramp|exit/.test(t) ? "M12 20V10l5-5M12 5h5v5" : "M7 20v-8a3 3 0 0 1 3-3h8M14 5l4 4l-4 4"; }
+    return "M12 20V5M6 11l6-6l6 6";
   }
 
   function finalLabel() { return stopLabel(nav.stops[nav.stops.length - 1]); }
@@ -953,6 +1050,7 @@
       nav.avoid = { tolls: !!avoid.tolls, highways: !!avoid.highways };
       adoptRoute(r);
       $("nav").hidden = false;
+      document.body.classList.add("navigating");
       $("action").hidden = true;
       renderStops();
       navTick();
@@ -1033,9 +1131,10 @@
     nav.legEnds = [];
     clearRouteArt();
     $("nav").hidden = true;
+    document.body.classList.remove("navigating");
     renderStops();
   }
-  $("nav-end").addEventListener("click", function () { endRoute(); });
+  $("nav-end").addEventListener("click", function () { endRoute(); panelClose(); });
 
   /* A point measured against the route: how far along it sits and how far off to the side. */
   function projectOnRoute(lat, lon) {
@@ -1142,6 +1241,7 @@
 
     $("nav-dist").textContent = fmtDist(toTurn);
     $("nav-text").textContent = turnText;
+    $("nav-arrow").setAttribute("d", turnArrow(turnText));
     $("nav-eta").textContent = fmtDur(remainingSec()) + ", " + fmtDist(left) + ", arrive " + fmtClock(now + remainingSec() * 1000);
     $("nav-stops").textContent = nav.stops.length > 1 ? "Stops " + nav.stops.length : "Add stop";
 
@@ -1270,7 +1370,8 @@
   function placeFacts(p) {
     var bits = [];
     if (p.price !== null) { bits.push("regular $" + p.price.toFixed(2)); }
-    bits.push(p.ahead !== null ? (p.ahead < 80 ? "right here" : fmtDist(p.ahead) + " ahead") : fmtDist(p.away) + " away");
+    if (p.ahead !== null) { bits.push(p.ahead < 80 ? "right here" : fmtDist(p.ahead) + " ahead"); }
+    else if (p.away !== null) { bits.push(fmtDist(p.away) + " away"); }
     if (p.open !== null) { bits.push(p.open ? "open" : "closed"); }
     if (p.rating !== null) { bits.push("rated " + p.rating.toFixed(1)); }
     return bits;
@@ -1279,7 +1380,7 @@
   function showPlaces() {
     var list = $("places-list");
     list.textContent = "";
-    $("places-title").textContent = found.query.charAt(0).toUpperCase() + found.query.slice(1) + (found.along ? " along your route" : " near you");
+    found.title = found.title || (found.query.charAt(0).toUpperCase() + found.query.slice(1) + (found.along ? " on your route" : " near you"));
     found.list.forEach(function (p, i) {
       var li = document.createElement("li");
       li.className = "place";
@@ -1300,19 +1401,48 @@
       li.appendChild(num); li.appendChild(name); li.appendChild(sub); li.appendChild(btns);
       list.appendChild(li);
     });
-    $("places-note").hidden = found.list.length > 0;
-    $("places-note").textContent = found.list.length ? "" : "Nothing found for that.";
-    if (!$("dlg-places").open) { openDialog($("dlg-places")); }
+    $("places-note").textContent = found.list.length ? "Say \"add the first one\", or tap." : "Nothing found for that.";
+    panelOpen("places", found.title);
+    found.title = "";
   }
 
-  function hidePlaces() { if ($("dlg-places").open) { closeDialog($("dlg-places")); } }
+  function hidePlaces() { if (panel.tab === "places") { panelClose(); } }
+
+  /* A place tapped on the map: look it up and offer it in the panel. */
+  function placeLookup(placeId) {
+    if (!settings.gkey || !placeId) { return; }
+    if ((usage().places || 0) >= PLACES_CAP) { addMsg("note", "This month's free place lookups are used up."); return; }
+    addUsage("places", 1);
+    fetch("https://places.googleapis.com/v1/places/" + encodeURIComponent(placeId), {
+      headers: { "X-Goog-Api-Key": settings.gkey, "X-Goog-FieldMask": "id,displayName,formattedAddress,shortFormattedAddress,location,rating,currentOpeningHours.openNow" }
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (p) {
+        if (!r.ok) { throw new Error((p.error && p.error.message) || ("Google answered " + r.status)); }
+        var loc = p.location || {};
+        var item = {
+          placeId: p.id || placeId,
+          name: clip((p.displayName && p.displayName.text) || "", 80) || "This place",
+          addr: clip(p.shortFormattedAddress || p.formattedAddress || "", 140),
+          lat: Number(loc.latitude), lon: Number(loc.longitude),
+          rating: typeof p.rating === "number" ? p.rating : null,
+          open: p.currentOpeningHours && typeof p.currentOpeningHours.openNow === "boolean" ? p.currentOpeningHours.openNow : null,
+          price: null, ahead: null, away: null
+        };
+        if (pos.lat !== null && isFinite(item.lat)) { item.away = haversine(pos.lat, pos.lon, item.lat, item.lon); }
+        found.list = [item];
+        found.query = item.name;
+        found.along = false;
+        found.title = item.name;
+        showPlaces();
+      });
+    }).catch(function (e) { addMsg("note", "That place could not be opened: " + clip(e && e.message, 140)); });
+  }
 
   /* Uses a search result: a new stop when a route is running, otherwise the destination. */
   function pickPlace(i, aloud) {
     var p = found.list[i];
     if (!p) { return Promise.reject(new Error("That result is not on the list.")); }
-    hidePlaces();
-    if ($("dlg-stops").open) { closeDialog($("dlg-stops")); }
+    panelClose();
     var stop = { name: p.name, addr: p.addr, placeId: p.placeId, lat: p.lat, lon: p.lon };
     var was = nav.active;
     if (aloud) { addMsg("me", (was ? "Add stop: " : "Route to ") + p.name); }
@@ -1382,11 +1512,11 @@
     }).then(function () {
       stopsBusy = false;
       renderStops();
-      if (!nav.active && $("dlg-stops").open) { closeDialog($("dlg-stops")); }
+      if (!nav.active && panel.tab === "stops") { panelClose(); }
     });
   }
 
-  $("nav-stops").addEventListener("click", function () { renderStops(); $("stops-in").value = ""; openDialog($("dlg-stops")); });
+  $("nav-stops").addEventListener("click", function () { $("stops-in").value = ""; panelOpen("stops"); });
   $("stops-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
     var text = $("stops-in").value.trim();
@@ -1570,48 +1700,65 @@
     return plan && plan.dur !== null && !plan.there ? e.start - LEAVE_BUFFER_MS - plan.dur * 1000 : null;
   }
 
+  function agendaRow(e, now) {
+    var li = document.createElement("li");
+    li.className = "agenda-item";
+    var time = document.createElement("span");
+    time.className = "agenda-time";
+    time.textContent = e.start <= now ? "Now" : (fmtDay(e.start) === "Today" ? "" : fmtDay(e.start) + " ") + fmtClock(e.start);
+    var title = document.createElement("span");
+    title.className = "agenda-title";
+    title.textContent = e.title;
+    var sub = document.createElement("span");
+    sub.className = "agenda-sub";
+    var leave = leaveAt(e), plan = cal.plans[e.id];
+    if (leave !== null && e.start > now) {
+      var mins = Math.round((leave - now) / 60000);
+      sub.textContent = (mins <= 0 ? "Leave now" : "Leave by " + fmtClock(leave)) + ", " + fmtDur(plan.dur) + " drive";
+      if (mins <= LEAVE_HEADS_UP_MIN) { sub.classList.add("due"); }
+    } else {
+      sub.textContent = e.location || e.calendar || "";
+    }
+    li.appendChild(time); li.appendChild(title); li.appendChild(sub);
+    var saved = drivable(e.location) ? null : memPlaceFor(e.title);
+    var where = drivable(e.location) ? e.location : (saved ? saved.detail : "");
+    if (where) {
+      var go = document.createElement("button");
+      go.type = "button";
+      go.className = "agenda-go";
+      go.textContent = "Go";
+      go.setAttribute("aria-label", "Start route to " + e.title);
+      go.addEventListener("click", function () { panelClose(); routeFromTap(where, e.title); });
+      li.appendChild(go);
+    }
+    return li;
+  }
+
   function renderAgenda() {
     var on = calOn();
     $("agenda").hidden = !on;
     document.body.classList.toggle("has-agenda", on);
-    if (!on) { return; }
+    var strip = $("strip-next"), today = $("today-list"), todayNote = $("today-note");
+    strip.textContent = "";
+    strip.classList.remove("due");
+    today.textContent = "";
+    if (!on) { todayNote.textContent = "The calendar is not connected. Add the calendar link in Settings."; return; }
     var list = $("agenda-list"), note = $("agenda-note");
     list.textContent = "";
-    var next = upcoming().slice(0, 2), now = Date.now();
-    next.forEach(function (e) {
-      var li = document.createElement("li");
-      li.className = "agenda-item";
-      var time = document.createElement("span");
-      time.className = "agenda-time";
-      time.textContent = e.start <= now ? "Now" : (fmtDay(e.start) === "Today" ? "" : fmtDay(e.start) + " ") + fmtClock(e.start);
-      var title = document.createElement("span");
-      title.className = "agenda-title";
-      title.textContent = e.title;
-      var sub = document.createElement("span");
-      sub.className = "agenda-sub";
-      var leave = leaveAt(e), plan = cal.plans[e.id];
-      if (leave !== null && e.start > now) {
-        var mins = Math.round((leave - now) / 60000);
-        sub.textContent = (mins <= 0 ? "Leave now" : "Leave by " + fmtClock(leave)) + ", " + fmtDur(plan.dur) + " drive";
-        if (mins <= LEAVE_HEADS_UP_MIN) { sub.classList.add("due"); }
-      } else {
-        sub.textContent = e.location || e.calendar || "";
-      }
-      li.appendChild(time); li.appendChild(title); li.appendChild(sub);
-      if (drivable(e.location)) {
-        var go = document.createElement("button");
-        go.type = "button";
-        go.className = "agenda-go";
-        go.textContent = "Go";
-        go.setAttribute("aria-label", "Start route to " + e.title);
-        go.addEventListener("click", function () { routeFromTap(e.location, e.title); });
-        li.appendChild(go);
-      }
-      list.appendChild(li);
-    });
-    if (cal.error) { note.textContent = "Calendar: " + cal.error; note.hidden = false; }
-    else if (!next.length) { note.textContent = cal.at ? "Nothing on the calendar through tomorrow." : "Reading your calendar."; note.hidden = false; }
-    else { note.hidden = true; }
+    var all = upcoming(), now = Date.now();
+    all.slice(0, 2).forEach(function (e) { list.appendChild(agendaRow(e, now)); });
+    all.slice(0, 8).forEach(function (e) { today.appendChild(agendaRow(e, now)); });
+    /* The strip carries the next event in a single line while moving. */
+    if (all.length) {
+      var e0 = all[0], leave = leaveAt(e0);
+      strip.textContent = (e0.start <= now ? "Now" : fmtClock(e0.start)) + " " + clip(e0.title, 28) +
+        (leave !== null && e0.start > now ? (leave <= now ? ", leave now" : ", leave by " + fmtClock(leave)) : "");
+      if (leave !== null && (leave - now) / 60000 <= LEAVE_HEADS_UP_MIN) { strip.classList.add("due"); }
+    }
+    var line = cal.error ? "Calendar: " + cal.error
+      : !all.length ? (cal.at ? "Nothing on the calendar through tomorrow." : "Reading your calendar.") : "";
+    note.textContent = line; note.hidden = !line;
+    todayNote.textContent = line;
   }
 
   function routeFromTap(dest, label) {
@@ -1720,6 +1867,19 @@
       mem.on = true;
     }).catch(function () { mem.on = false; });
   }
+  /* The sheet can change mid-drive (edited on a phone, or by Copilot from another device), so it is
+     read again before a question when the copy is older than two minutes, and every few minutes. */
+  var MEM_STALE_MS = 120000;
+  function memFresh() {
+    if (!calOn() || (mem.at && Date.now() - mem.at < MEM_STALE_MS)) { return Promise.resolve(); }
+    if (!mem.loading) {
+      mem.loading = memLoad().then(function () { mem.loading = null; }, function () { mem.loading = null; });
+    }
+    /* Never hold a question up for long on a slow connection: the last copy is good enough. */
+    return Promise.race([mem.loading, new Promise(function (ok) { setTimeout(ok, mem.on ? 2500 : 5000); })]);
+  }
+  setInterval(function () { if (started && !document.hidden) { memFresh(); } }, 300000);
+
   function memLine(r) { return r.name + ": " + r.detail + (r.notes ? " (" + r.notes + ")" : ""); }
   /* What Claude sees on every turn. Kept compact; recall searches the rest. */
   function memContext() {
@@ -1830,7 +1990,22 @@
     log.appendChild(p);
     while (log.children.length > 40) { log.removeChild(log.firstChild); }
     log.scrollTop = log.scrollHeight;
+    caption(kind, text);
     return p;
+  }
+
+  /* The one line on the main screen. The whole conversation is in the panel under Talk. */
+  function caption(kind, text) {
+    $("caption").setAttribute("data-kind", kind);
+    $("caption-who").textContent = kind === "me" ? "You" : kind === "note" ? "Note" : "Copilot";
+    $("caption-text").textContent = text;
+    /* On the road the line steps aside once it has been read, so the map stays clear. */
+    $("caption").classList.remove("rest");
+    clearTimeout(captionTimer);
+    captionTimer = setTimeout(function rest() {
+      if (talkState !== "idle" || speaking) { captionTimer = setTimeout(rest, 5000); return; }
+      $("caption").classList.add("rest");
+    }, 20000);
   }
 
   /* ------------------------------------------------------------------ */
@@ -1965,6 +2140,36 @@
         },
         required: ["destination"]
       }
+    },
+    {
+      name: "set_display_mode",
+      description: "Switch the dashboard between its day look (cyan) and night look (dim amber), or back to automatic, which follows sunrise and sunset. Use for 'night mode', 'day mode', 'dim the screen', 'it is too bright', 'go back to auto'.",
+      input_schema: {
+        type: "object",
+        properties: { mode: { type: "string", enum: ["auto", "day", "night"] } },
+        required: ["mode"]
+      }
+    },
+    {
+      name: "map_view",
+      description: "Move the map on the dashboard. zoom_in and zoom_out change how much road is visible, overview pulls back to show the whole route, recenter returns to following the truck. Use for 'zoom out', 'zoom in', 'show me the whole route', 'recenter', 'where am I'.",
+      input_schema: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["zoom_in", "zoom_out", "overview", "recenter"] },
+          steps: { type: "integer", description: "How many zoom steps, 1 to 4. Default 1; use 2 or more for 'way out' or 'a lot'." }
+        },
+        required: ["action"]
+      }
+    },
+    {
+      name: "show_panel",
+      description: "Open or close the side panel on the dashboard so the driver can see or manage something. stops is the route's stops in order, today is the calendar and weather, places is the last search results, talk is the full conversation, truck is the vehicle, close shuts the panel. Use for 'show my stops', 'show my day', 'show me the list again', 'close that'.",
+      input_schema: {
+        type: "object",
+        properties: { section: { type: "string", enum: ["stops", "today", "places", "talk", "truck", "close"] } },
+        required: ["section"]
+      }
     }
   ];
 
@@ -1981,6 +2186,7 @@
       active_weather_alerts: weather.alerts.map(function (a) { return a.event + (a.headline ? " (" + clip(a.headline, 160) + ")" : ""); }),
       vehicle: "2022 Toyota 4Runner. No live vehicle data is connected yet, so fuel level, tire pressure and trouble codes are unknown.",
       memory: memContext(),
+      display: settings.theme + " mode, showing the " + shownTheme() + " look",
       just_offered: offer ? "You just offered a route to " + offer.title + " at " + offer.where + ". If the driver agrees, call route_to with that address. If not, ask where they are going." : undefined,
       navigation: nav.active ? {
         destination: finalLabel(),
@@ -2006,6 +2212,7 @@
       "Match the length to the question. Commands and quick facts get one or two sentences, answer first. When the driver wants to think something through, hold a real conversation: reason it out, give your view, and ask a follow-up when it moves things forward. Stay under about six sentences a turn so they can cut in.",
       "This is a spoken conversation. When you need something from the driver, end your reply with one clear question: the microphone opens by itself after a reply that ends in a question. Do not end with a question when you need nothing.",
       "Work things out before asking. Use the tools, the calendar, the saved memory and the vehicle facts together. Example: 'I have half a tank and need gas in about 50 miles' means work out the range from the tank size and mileage in memory, then call find_places for gas with from_miles and within_miles set to the right stretch of the route, and offer the cheapest sensible one.",
+      "You control the dashboard itself. set_display_mode switches the day and night look, map_view zooms the map or shows the whole route, and show_panel opens the side panel with stops, the calendar, search results or the conversation. Do these when asked instead of saying you cannot.",
       "Never ask the driver to read, type or look at the screen for long. When a place or route is requested, call the matching tool instead of describing how to get there.",
       "Memory: the context holds what the driver has saved, such as places, people, notes and vehicle facts. Use saved places by name: 'the gym' or 'home' means the saved address. When the driver tells you something worth keeping, or says to remember it, call remember. Call recall to search everything saved.",
       "The calendar in the context shows only the next few events. For anything else about the schedule, call get_calendar. For when to leave, call drive_time for the event's place and allow five minutes to park. To drive to an event, call route_to with its place, or with the saved place it refers to. Only call add_event after the driver has confirmed the title, day and time aloud.",
@@ -2156,6 +2363,29 @@
           fmtClock(Date.now() + r.durationSec * 1000) + ".";
       }).catch(function (e) { return "The drive time could not be worked out: " + clip(e && e.message, 160); });
     }
+    if (name === "set_display_mode") {
+      var mode = ["auto", "day", "night"].indexOf(input.mode) >= 0 ? input.mode : "auto";
+      setTheme(mode);
+      return Promise.resolve("The display is set to " + mode + (mode === "auto" ? ", which is showing the " + shownTheme() + " look right now." : "."));
+    }
+    if (name === "map_view") {
+      if (!map.obj) { return Promise.resolve("The map is not on. It needs the Google key in Settings."); }
+      var n = Math.max(1, Math.min(4, parseInt(input.steps, 10) || 1));
+      if (input.action === "zoom_in") { mapZoom(n); return Promise.resolve("Zoomed in."); }
+      if (input.action === "zoom_out") { mapZoom(-n); return Promise.resolve("Zoomed out."); }
+      if (input.action === "overview") {
+        return Promise.resolve(mapOverview() ? (nav.active ? "The whole route is on screen. It goes back to following the truck by itself." : "Pulled back to show the area.") : "The map could not show that.");
+      }
+      map.bias = 0; mapRecenter();
+      return Promise.resolve("The map is back on the truck.");
+    }
+    if (name === "show_panel") {
+      if (input.section === "close") { panelClose(); return Promise.resolve("Panel closed."); }
+      if (input.section === "stops" && !nav.active) { return Promise.resolve("No route is running, so there are no stops to show."); }
+      if (input.section === "places" && !found.list.length) { return Promise.resolve("There are no search results to show yet."); }
+      panelOpen(["stops", "today", "places", "talk", "truck"].indexOf(input.section) >= 0 ? input.section : "today");
+      return Promise.resolve("It is on screen.");
+    }
     if (name === "end_route") {
       if (!nav.active) { return Promise.resolve("No route was running."); }
       endRoute();
@@ -2181,7 +2411,7 @@
     var rounds = 0;
 
     function step() {
-      return callClaude(working).then(function (res) {
+      return (rounds ? Promise.resolve() : memFresh()).then(function () { return callClaude(working); }).then(function (res) {
         var blocks = res.content || [];
         var said = blocks.filter(function (b) { return b.type === "text"; }).map(function (b) { return b.text; }).join(" ").trim();
         var uses = blocks.filter(function (b) { return b.type === "tool_use"; });
@@ -2264,6 +2494,8 @@
     talkState = state;
     if (state === "idle") { flushPending(); }
     $("talk").setAttribute("data-state", state);
+    $("beam").setAttribute("data-state", state);
+    if (state !== "idle") { $("caption").classList.remove("rest"); }
     $("talk-label").textContent =
       state === "listening" ? "Listening" :
       state === "thinking" ? "Thinking" :
@@ -2850,6 +3082,157 @@
     settings.gvoice = settings.gkey ? ($("set-gvoice").value || "") : "";
   }
   $("open-settings").addEventListener("click", function () { loadVoices(); fillSettings(); openDialog($("dlg-settings")); });
+
+  /* ------------------------------------------------------------------ */
+  /* Side panel                                                          */
+  /* ------------------------------------------------------------------ */
+
+  var PANEL_TITLES = { places: "Places", stops: "Stops", today: "Today", talk: "Conversation", truck: "4Runner", more: "More" };
+  var PANEL_IDLE_MS = 15000;
+  function panelOpen(tab, title) {
+    if (!PANEL_TITLES[tab]) { tab = "today"; }
+    panel.tab = tab;
+    Object.keys(PANEL_TITLES).forEach(function (t) { $("tab-" + t).hidden = t !== tab; });
+    Array.prototype.forEach.call(document.querySelectorAll(".panel-tabs button"), function (b) {
+      b.classList.toggle("on", b.getAttribute("data-tab") === tab);
+    });
+    $("panel-title").textContent = title || PANEL_TITLES[tab];
+    if (tab === "stops") { renderStops(); }
+    if (tab === "today") { renderAgenda(); }
+    $("nav-end").hidden = !nav.active;
+    $("stops-note").textContent = nav.active ? "The last stop is your destination. Use the arrows to change the order."
+      : "No route is running. Add a place here to start one.";
+    $("panel").hidden = false;
+    document.body.classList.add("panel-open");
+    $("open-panel").classList.add("on");
+    if (tab === "talk") { $("log").scrollTop = $("log").scrollHeight; }
+    panelTouch();
+    mapResized();
+  }
+  function panelClose() {
+    if (!panel.tab) { return; }
+    panel.tab = "";
+    clearTimeout(panel.timer);
+    $("panel").hidden = true;
+    document.body.classList.remove("panel-open");
+    $("open-panel").classList.remove("on");
+    mapResized();
+  }
+  /* Left alone on the road, the panel gets out of the way by itself. Parked, it stays put. */
+  function panelTouch() {
+    clearTimeout(panel.timer);
+    if (!panel.tab) { return; }
+    panel.timer = setTimeout(function () {
+      if (!rolling || document.activeElement === $("type-in") || document.activeElement === $("stops-in")) { panelTouch(); return; }
+      panelClose();
+    }, PANEL_IDLE_MS);
+  }
+  function mapResized() {
+    var g = window.google && window.google.maps;
+    if (!map.obj || !g) { return; }
+    setTimeout(function () {
+      try { if (g.event && g.event.trigger) { g.event.trigger(map.obj, "resize"); } } catch (e) { /* ignore */ }
+      followMap(true);
+    }, 60);
+  }
+  ["pointerdown", "input", "scroll", "keydown"].forEach(function (ev) {
+    $("panel").addEventListener(ev, panelTouch, { passive: true, capture: true });
+  });
+  $("panel-close").addEventListener("click", panelClose);
+  $("open-panel").addEventListener("click", function () {
+    if (panel.tab) { panelClose(); } else { panelOpen(nav.active ? "stops" : found.list.length ? "places" : "today"); }
+  });
+  $("open-truck").addEventListener("click", function () { if (panel.tab === "truck") { panelClose(); } else { panelOpen("truck"); } });
+  Array.prototype.forEach.call(document.querySelectorAll(".panel-tabs button"), function (b) {
+    b.addEventListener("click", function () { panelOpen(b.getAttribute("data-tab")); });
+  });
+  $("caption").addEventListener("click", function (ev) {
+    if (ev.target.closest && ev.target.closest("button, a")) { return; }
+    panelOpen("talk");
+  });
+
+  /* ------------------------------------------------------------------ */
+  /* Parked or moving                                                    */
+  /* ------------------------------------------------------------------ */
+
+  /* Parked shows everything. Once rolling the cards tuck away and the strips carry it in one line.
+     A pause at a light does not count as parked. */
+  var PARK_AFTER_MS = 30000;
+  function motion() {
+    var mph = pos.speed === null ? 0 : pos.speed * 2.23694, now = Date.now();
+    if (!sunChecked) { sunChecked = true; applyTheme(); }
+    if (mph >= 6) { slowSince = 0; setRolling(true); }
+    else if (mph < 2) {
+      if (!slowSince) { slowSince = now; }
+      if (rolling && now - slowSince >= PARK_AFTER_MS) { setRolling(false); }
+    }
+    /* Looked around the map while driving: it comes back to the truck by itself. */
+    if (map.free && rolling && now - map.freeAt > 10000) { mapRecenter(); }
+  }
+  function setRolling(on) {
+    if (rolling === on) { return; }
+    rolling = on;
+    document.body.classList.toggle("moving", on);
+    if (on) { panelTouch(); }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Day and night                                                       */
+  /* ------------------------------------------------------------------ */
+
+  /* How high the sun is, in degrees, from the time and the truck's position. */
+  function sunAltitude(lat, lon, when) {
+    var rad = Math.PI / 180;
+    var d = (when / 1000 - 946728000) / 86400;
+    var L = (280.46 + 0.9856474 * d) % 360, g = ((357.528 + 0.9856003 * d) % 360) * rad;
+    var lambda = (L + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g)) * rad;
+    var eps = (23.439 - 0.0000004 * d) * rad;
+    var dec = Math.asin(Math.sin(eps) * Math.sin(lambda));
+    var ra = Math.atan2(Math.cos(eps) * Math.sin(lambda), Math.cos(lambda));
+    var gmst = (18.697374558 + 24.06570982441908 * d) % 24;
+    var H = (gmst * 15 + lon) * rad - ra;
+    return Math.asin(Math.sin(lat * rad) * Math.sin(dec) + Math.cos(lat * rad) * Math.cos(dec) * Math.cos(H)) / rad;
+  }
+  function shownTheme() {
+    if (settings.theme === "day" || settings.theme === "night") { return settings.theme; }
+    if (pos.lat !== null) { return sunAltitude(pos.lat, pos.lon, Date.now()) > -3 ? "day" : "night"; }
+    var h = new Date().getHours();
+    return h >= 7 && h < 19 ? "day" : "night";
+  }
+  var MODE_ICONS = {
+    auto: "M12 3a9 9 0 1 0 0 18a9 9 0 0 0 0-18zM12 3v18M12 7.5h7.5M12 12h9M12 16.5h7.5",
+    day: "M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8zM12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19",
+    night: "M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"
+  };
+  function applyTheme() {
+    var look = shownTheme();
+    if (document.body.getAttribute("data-theme") !== look) {
+      document.body.setAttribute("data-theme", look);
+      var meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) { meta.setAttribute("content", look === "night" ? "#070503" : "#04090d"); }
+    }
+    $("mode-icon").setAttribute("d", MODE_ICONS[settings.theme] || MODE_ICONS.auto);
+    $("mode-btn").setAttribute("aria-label", "Display mode: " + settings.theme + ". Tap to change.");
+    Array.prototype.forEach.call(document.querySelectorAll(".seg button"), function (b) {
+      b.classList.toggle("on", b.getAttribute("data-mode") === settings.theme);
+    });
+  }
+  function setTheme(mode) {
+    settings.theme = mode;
+    if (store.get("copilot.settings", null)) { store.set("copilot.settings", settings); }
+    applyTheme();
+  }
+  $("mode-btn").addEventListener("click", function () {
+    var next = { auto: "day", day: "night", night: "auto" }[settings.theme] || "auto";
+    setTheme(next);
+    caption("ai", next === "auto" ? "Display follows the sun. Showing the " + shownTheme() + " look now." : "Display set to " + next + ".");
+  });
+  Array.prototype.forEach.call(document.querySelectorAll(".seg button"), function (b) {
+    b.addEventListener("click", function () { setTheme(b.getAttribute("data-mode")); });
+  });
+  if (["auto", "day", "night"].indexOf(settings.theme) < 0) { settings.theme = "auto"; }
+  applyTheme();
+  setInterval(applyTheme, 60000);
   $("set-gkey").addEventListener("change", function () {
     fillGoogleVoices($("set-gkey").value.trim(), $("set-gvoice").value);
   });

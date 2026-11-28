@@ -3,19 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval' https://*.googleapis.com https://*.gstatic.com *.google.com https://*.ggpht.com *.googleusercontent.com blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' https://*.googleapis.com https://*.gstatic.com *.google.com *.googleusercontent.com data: blob:; font-src https://fonts.gstatic.com; media-src 'self' blob: data:; worker-src blob:; frame-src *.google.com; manifest-src 'self'; connect-src 'self' https://script.googleusercontent.com https://api.anthropic.com https://api.weather.gov https://*.googleapis.com *.google.com https://*.gstatic.com data: blob:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval' https://*.googleapis.com https://*.gstatic.com *.google.com https://*.ggpht.com *.googleusercontent.com blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' https://*.googleapis.com https://*.gstatic.com *.google.com *.googleusercontent.com data: blob:; font-src 'self' https://fonts.gstatic.com; media-src 'self' blob: data:; worker-src blob:; frame-src *.google.com; manifest-src 'self'; connect-src 'self' https://script.googleusercontent.com https://api.anthropic.com https://api.weather.gov https://*.googleapis.com *.google.com https://*.gstatic.com data: blob:; base-uri 'none'; form-action 'none'">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Copilot">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="theme-color" content="#151a1f">
+<meta name="theme-color" content="#04090d">
 <meta name="robots" content="noindex">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="app.css?v=4.1">
+<link rel="stylesheet" href="app.css?v=5.0">
 <title>Copilot</title>
 </head>
-<body data-version="4.1">
+<body data-version="5.0">
 
 <!-- Start screen: one tap unlocks voice, location and the wake lock -->
 <div class="start" id="start">
@@ -32,118 +32,191 @@
   </div>
 </div>
 
-<header class="bar">
-  <div class="bar-time">
-    <span class="clock" id="clock">--:--</span>
-    <span class="area" id="area">Finding your position</span>
+<!-- Live map behind everything. Hidden until a Google key is saved in Settings. -->
+<div class="map-wrap" id="map-wrap" hidden>
+  <div class="map" id="map"></div>
+  <div class="map-tint" aria-hidden="true"></div>
+  <svg class="puck" id="puck" viewBox="0 0 48 48" aria-hidden="true" hidden>
+    <circle cx="24" cy="24" r="22" class="puck-halo"/>
+    <path d="M24 9 L36 37 L24 30 L12 37 Z" class="puck-arrow"/>
+  </svg>
+</div>
+
+<div class="hud">
+<div class="stage">
+
+  <header class="bar">
+    <div class="bar-time">
+      <span class="clock" id="clock">--:--</span>
+      <span class="area" id="area">Finding your position</span>
+      <span class="strip-wx" id="strip-wx"></span>
+      <span class="strip-next" id="strip-next"></span>
+    </div>
+    <div class="bar-status">
+      <span class="chip" id="chip-gps" data-state="off">GPS</span>
+      <span class="chip" id="chip-net" data-state="off">Data</span>
+      <span class="chip" id="chip-ai" data-state="off">Claude</span>
+      <button class="icon-btn" id="mode-btn" type="button" aria-label="Display mode">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path id="mode-icon" d="M12 8a4 4 0 1 0 0 8a4 4 0 0 0 0-8zM12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg>
+      </button>
+      <button class="icon-btn" id="open-panel" type="button" aria-label="Open panel">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="mid">
+    <div class="left">
+      <!-- Turn guidance. Shown only while a route is running. -->
+      <section class="nav card-cut" id="nav" aria-label="Route guidance" hidden>
+        <svg class="nav-arrow" viewBox="0 0 24 24" aria-hidden="true"><path id="nav-arrow" d="M12 20V5M6 11l6-6l6 6"/></svg>
+        <div class="nav-turn">
+          <span class="nav-dist" id="nav-dist"></span>
+          <span class="nav-text" id="nav-text"></span>
+          <span class="nav-eta" id="nav-eta"></span>
+        </div>
+        <button class="nav-stops" type="button" id="nav-stops">Add stop</button>
+      </section>
+
+      <!-- Full detail. Shown when parked, tucked away once moving. -->
+      <div class="rail" id="rail">
+        <section class="card weather" aria-label="Weather">
+          <div class="wx-now">
+            <span class="wx-temp" id="wx-temp">--°</span>
+            <span class="wx-text" id="wx-text">Weather loads after the first position fix.</span>
+          </div>
+          <p class="wx-next" id="wx-next"></p>
+          <div class="alerts" id="alerts"></div>
+        </section>
+        <section class="card agenda" id="agenda" aria-label="Calendar" hidden>
+          <ul class="agenda-list" id="agenda-list"></ul>
+          <p class="agenda-note" id="agenda-note" hidden></p>
+        </section>
+        <section class="card vehicle" aria-label="Vehicle">
+          <h2>4Runner</h2>
+          <p id="vehicle-state">Adapter not connected. Fuel, tire pressure and warning codes appear here once it is plugged in.</p>
+        </section>
+      </div>
+    </div>
+
+    <div class="map-ctl" id="map-ctl">
+      <button class="pill-btn" id="recenter" type="button" hidden>Recenter</button>
+      <button class="icon-btn solid" id="zoom-in" type="button" aria-label="Zoom in"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
+      <button class="icon-btn solid" id="zoom-out" type="button" aria-label="Zoom out"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14"/></svg></button>
+    </div>
   </div>
-  <div class="bar-status">
-    <span class="chip" id="chip-gps" data-state="off">GPS</span>
-    <span class="chip" id="chip-net" data-state="off">Data</span>
-    <span class="chip" id="chip-ai" data-state="off">Claude</span>
-    <button class="icon-btn" id="open-settings" type="button" aria-label="Settings">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M14 4v6M6 14v6"/></svg>
-    </button>
-  </div>
-</header>
 
-<main class="deck">
-
-  <!-- Live map. Hidden until a Google key is saved in Settings. -->
-  <div class="map-wrap" id="map-wrap" hidden>
-    <div class="map" id="map"></div>
-    <svg class="puck" id="puck" viewBox="0 0 48 48" aria-hidden="true" hidden>
-      <circle cx="24" cy="24" r="22" class="puck-halo"/>
-      <path d="M24 9 L36 37 L24 30 L12 37 Z" class="puck-arrow"/>
-    </svg>
+  <!-- What Copilot heard or said, one line at a time. The full conversation is in the panel. -->
+  <div class="caption-row">
+    <div class="caption" id="caption">
+      <span class="caption-who" id="caption-who">Copilot</span>
+      <p class="caption-text" id="caption-text">Tap Talk and ask for anything.</p>
+      <div class="beam" id="beam" data-state="idle" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="action" id="action" hidden>
+        <span class="action-text" id="action-text"></span>
+        <a class="sign sign-guide action-go" id="action-go" href="#" target="_blank" rel="noopener">Open in Maps</a>
+      </div>
+      <button class="plain-btn stop-btn" id="quiet" type="button" hidden>Stop talking</button>
+    </div>
   </div>
 
-  <!-- Turn guidance. Shown only while a route is running. -->
-  <section class="nav" id="nav" aria-label="Route guidance" hidden>
-    <div class="nav-turn">
-      <span class="nav-dist" id="nav-dist"></span>
-      <span class="nav-text" id="nav-text"></span>
-    </div>
-    <div class="nav-foot">
-      <span class="nav-eta" id="nav-eta"></span>
-      <span class="nav-btns">
-        <button class="nav-end" type="button" id="nav-stops">Add stop</button>
-        <button class="nav-end" type="button" id="nav-end">End route</button>
-      </span>
-    </div>
-  </section>
-
-  <section class="cluster" aria-label="Speed and heading">
-    <div class="speed">
-      <span class="speed-num" id="speed">0</span>
-      <span class="speed-unit">mph</span>
-    </div>
-    <div class="cluster-side">
-      <div class="heading" id="heading">--</div>
-      <div class="trip" id="trip">Trip 0.0 mi</div>
-    </div>
-  </section>
-
-  <section class="weather" aria-label="Weather">
-    <div class="wx-now">
-      <span class="wx-temp" id="wx-temp">--°</span>
-      <span class="wx-text" id="wx-text">Weather loads after the first position fix.</span>
-    </div>
-    <p class="wx-next" id="wx-next"></p>
-    <div class="alerts" id="alerts"></div>
-  </section>
-
-  <section class="agenda" id="agenda" aria-label="Calendar" hidden>
-    <ul class="agenda-list" id="agenda-list"></ul>
-    <p class="agenda-note" id="agenda-note" hidden></p>
-  </section>
-
-  <nav class="signs" aria-label="Quick routes">
-    <button class="sign sign-service" type="button" data-find="gas station">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V5a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v15M4 20h11M7 8h5v4H7zM14 11h2a2 2 0 0 1 2 2v3a1.5 1.5 0 0 0 3 0V8l-3-3"/></svg>
-      Gas
-    </button>
-    <button class="sign sign-service" type="button" data-find="restaurants">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3v8M5 3v5a2 2 0 0 0 4 0V3M7 11v10M17 3c-2 2-3 4-3 7h3v11"/></svg>
-      Food
-    </button>
-    <button class="sign sign-service" type="button" data-find="coffee">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9h11v6a5 5 0 0 1-5 5h-1a5 5 0 0 1-5-5zM16 10h2a2.5 2.5 0 0 1 0 5h-2M8 3v3M12 3v3"/></svg>
-      Coffee
-    </button>
-    <button class="sign sign-guide" type="button" id="open-route">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 17-7-4-7 4z"/></svg>
-      Route to
-    </button>
-  </nav>
-
-  <section class="vehicle" aria-label="Vehicle">
-    <div class="vehicle-text">
-      <h2>4Runner</h2>
-      <p id="vehicle-state">Adapter not connected. Fuel, tire pressure and warning codes appear here once it is plugged in.</p>
-    </div>
-    <button class="plain-btn" type="button" id="open-vehicle">Set up adapter</button>
-  </section>
-
-  <section class="talk" aria-label="Talk to Claude">
-    <div class="log" id="log" aria-live="polite">
-      <p class="log-empty" id="log-empty">Tap Talk and ask for anything: a route, the weather ahead, or help thinking something through.</p>
-    </div>
-    <div class="action" id="action" hidden>
-      <span class="action-text" id="action-text"></span>
-      <a class="sign sign-guide action-go" id="action-go" href="#" target="_blank" rel="noopener">Open in Maps</a>
-    </div>
-    <form class="talk-row" id="type-form">
+  <footer class="foot">
+    <section class="cluster" aria-label="Speed and heading">
+      <span class="speed"><span class="speed-num" id="speed">0</span><span class="speed-unit">mph</span></span>
+      <span class="heading" id="heading">--</span>
+      <span class="trip" id="trip">Trip 0.0 mi</span>
+    </section>
+    <div class="foot-btns">
+      <nav class="signs" aria-label="Quick stops">
+        <button class="icon-btn" type="button" data-find="gas station" aria-label="Find gas"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V5a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v15M4 20h11M7 8h5v4H7zM14 11h2a2 2 0 0 1 2 2v3a1.5 1.5 0 0 0 3 0V8l-3-3"/></svg></button>
+        <button class="icon-btn" type="button" data-find="restaurants" aria-label="Find food"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3v8M5 3v5a2 2 0 0 0 4 0V3M7 11v10M17 3c-2 2-3 4-3 7h3v11"/></svg></button>
+        <button class="icon-btn" type="button" data-find="coffee" aria-label="Find coffee"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9h11v6a5 5 0 0 1-5 5h-1a5 5 0 0 1-5-5zM16 10h2a2.5 2.5 0 0 1 0 5h-2M8 3v3M12 3v3"/></svg></button>
+        <button class="icon-btn" type="button" id="open-route" aria-label="Route to"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 17-7-4-7 4z"/></svg></button>
+        <button class="icon-btn" type="button" id="open-truck" aria-label="4Runner"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h8a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8 8h8M9 12h6"/></svg></button>
+      </nav>
       <button class="talk-btn" id="talk" type="button" data-state="idle">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg>
         <span id="talk-label">Talk</span>
       </button>
-      <input class="type-in" id="type-in" type="text" autocomplete="off" autocapitalize="sentences" placeholder="Or type while parked" aria-label="Type a message">
-      <button class="plain-btn stop-btn" id="quiet" type="button" hidden>Stop talking</button>
-    </form>
-  </section>
+    </div>
+  </footer>
 
-</main>
+</div>
+
+<!-- Side panel. Slides in for anything that needs managing, and leaves the route in view. -->
+<aside class="panel" id="panel" aria-label="Panel" hidden>
+  <div class="panel-head">
+    <h2 id="panel-title">Places</h2>
+    <button class="icon-btn" id="panel-close" type="button" aria-label="Close panel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <div class="panel-body">
+    <section class="tab" id="tab-places" hidden>
+      <ol class="places" id="places-list"></ol>
+      <p class="fine" id="places-note">Search by voice, or tap Gas, Food or Coffee. Tapping a place on the map opens it here.</p>
+    </section>
+    <section class="tab" id="tab-stops" hidden>
+      <ol class="stops" id="stops-list"></ol>
+      <p class="fine" id="stops-note">The last stop is your destination. Use the arrows to change the order.</p>
+      <form class="stops-add" id="stops-form">
+        <input type="text" id="stops-in" autocomplete="off" placeholder="Add a stop: address or place" aria-label="Add a stop">
+        <button class="pill-btn go" type="submit">Add</button>
+      </form>
+      <div class="stops-quick">
+        <button class="pill-btn" type="button" data-stop-find="gas station">Gas</button>
+        <button class="pill-btn" type="button" data-stop-find="restaurants">Food</button>
+        <button class="pill-btn" type="button" data-stop-find="coffee">Coffee</button>
+      </div>
+      <button class="pill-btn danger" type="button" id="nav-end">End route</button>
+    </section>
+    <section class="tab" id="tab-today" hidden>
+      <p class="today-wx" id="today-wx">Weather loads after the first position fix.</p>
+      <div class="alerts" id="today-alerts"></div>
+      <ul class="agenda-list" id="today-list"></ul>
+      <p class="fine" id="today-note"></p>
+    </section>
+    <section class="tab" id="tab-talk" hidden>
+      <div class="log" id="log" aria-live="polite">
+        <p class="log-empty" id="log-empty">Tap Talk and ask for anything: a route, the weather ahead, or help thinking something through.</p>
+      </div>
+      <form class="stops-add" id="type-form">
+        <input class="type-in" id="type-in" type="text" autocomplete="off" autocapitalize="sentences" placeholder="Type while parked" aria-label="Type a message">
+        <button class="pill-btn go" type="submit">Send</button>
+      </form>
+    </section>
+    <section class="tab" id="tab-truck" hidden>
+      <p>Adapter not connected. Tire pressure, fuel, battery and warning codes show here once it is plugged in.</p>
+      <button class="pill-btn" type="button" id="open-vehicle">Set up adapter</button>
+    </section>
+    <section class="tab" id="tab-more" hidden>
+      <div class="seg" role="group" aria-label="Display mode">
+        <button type="button" data-mode="auto">Auto</button>
+        <button type="button" data-mode="day">Day</button>
+        <button type="button" data-mode="night">Night</button>
+      </div>
+      <button class="pill-btn" type="button" id="open-settings">Settings and keys</button>
+      <h3>Things you can say</h3>
+      <ul class="say">
+        <li>Take me home.</li>
+        <li>Find the cheapest gas in the next 50 miles.</li>
+        <li>Add the first one as a stop.</li>
+        <li>Make coffee my first stop.</li>
+        <li>When do I need to leave for my next meeting?</li>
+        <li>Remember that the gate code is in my notes.</li>
+        <li>Zoom out. Show the whole route. Recenter.</li>
+        <li>Switch to night mode.</li>
+      </ul>
+    </section>
+  </div>
+  <nav class="panel-tabs" aria-label="Panel sections">
+    <button type="button" data-tab="places">Places</button>
+    <button type="button" data-tab="stops">Stops</button>
+    <button type="button" data-tab="today">Today</button>
+    <button type="button" data-tab="talk">Talk</button>
+    <button type="button" data-tab="truck">Truck</button>
+    <button type="button" data-tab="more">More</button>
+  </nav>
+</aside>
+</div>
 
 <!-- Route dialog -->
 <dialog class="sheet" id="dlg-route">
@@ -165,39 +238,6 @@
       <button class="sign sign-guide" type="submit">Start route</button>
     </div>
   </form>
-</dialog>
-
-<!-- Stops on the route: order them, remove them, add more -->
-<dialog class="sheet sheet-wide" id="dlg-stops">
-  <div class="sheet-body">
-    <h2>Stops</h2>
-    <ol class="stops" id="stops-list"></ol>
-    <p class="fine" id="stops-note">The last stop is your destination. Use the arrows to change the order.</p>
-    <form class="stops-add" id="stops-form">
-      <input type="text" id="stops-in" autocomplete="off" placeholder="Add a stop: address or place" aria-label="Add a stop">
-      <button class="sign sign-guide" type="submit">Add</button>
-    </form>
-    <div class="stops-quick">
-      <button class="sign sign-service" type="button" data-stop-find="gas station">Gas</button>
-      <button class="sign sign-service" type="button" data-stop-find="restaurants">Food</button>
-      <button class="sign sign-service" type="button" data-stop-find="coffee">Coffee</button>
-    </div>
-    <div class="sheet-actions">
-      <button class="plain-btn" type="button" data-close>Done</button>
-    </div>
-  </div>
-</dialog>
-
-<!-- Places found, shown here instead of in a maps app -->
-<dialog class="sheet sheet-wide" id="dlg-places">
-  <div class="sheet-body">
-    <h2 id="places-title">Places</h2>
-    <ol class="places" id="places-list"></ol>
-    <p class="fine" id="places-note" hidden></p>
-    <div class="sheet-actions">
-      <button class="plain-btn" type="button" data-close>Close</button>
-    </div>
-  </div>
 </dialog>
 
 <!-- Vehicle dialog -->
@@ -343,6 +383,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=4.1"></script>
+<script src="app.js?v=5.0"></script>
 </body>
 </html>
