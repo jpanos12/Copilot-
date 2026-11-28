@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "1.2";
+  var VERSION = "1.3";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -31,10 +31,12 @@
   /* Free-allowance guard. Google gives 1,000,000 voice characters and 10,000 map loads a month
      at no charge. Copilot stops short of both and falls back, so this iPad cannot run past them. */
   var VOICE_CAP = 900000, MAP_CAP = 9000;
+  var STT_CAP = 55 * 60;      /* seconds of transcription a month (Google gives 60 minutes free) */
+  var ROUTE_CAP = 4500;       /* route calculations a month (Google gives 5,000 free) */
   function monthKey() { var d = new Date(); return d.getFullYear() + "-" + (d.getMonth() + 1); }
   function usage() {
     var u = store.get("copilot.usage", {});
-    if (u.month !== monthKey()) { u = { month: monthKey(), chars: 0, maps: 0 }; }
+    if (u.month !== monthKey()) { u = { month: monthKey(), chars: 0, maps: 0, stt: 0, routes: 0 }; }
     return u;
   }
   function addUsage(kind, n) {
@@ -305,7 +307,8 @@
         build(names);
         var u = usage();
         note.textContent = names.length + " British voices loaded. Pick one, then tap Preview voice. Used this month: " +
-          u.chars.toLocaleString("en-US") + " of 1,000,000 free voice characters, " + u.maps + " of 10,000 free map loads.";
+          u.chars.toLocaleString("en-US") + " of 1,000,000 free voice characters, " + u.maps + " of 10,000 free map loads, " +
+          Math.round((u.stt || 0) / 60) + " of 60 free listening minutes, " + (u.routes || 0) + " of 5,000 free route checks.";
       });
     }).catch(function (e) {
       note.textContent = "Google did not return the voice list: " + clip(e.message, 120);
@@ -345,6 +348,7 @@
 
     gpsHealth();
     followMap(false);
+    navTick();
     weather.maybeRefresh();
   }
 
@@ -456,6 +460,7 @@
       map.obj = new g.Map($("map"), opts);
       try { new g.TrafficLayer().setMap(map.obj); } catch (e) { /* traffic is optional */ }
       followMap(true);
+      drawRoute();
     } catch (e) {
       mapFailed("The map could not start: " + clip(e && e.message, 120));
     }
@@ -652,6 +657,249 @@
   });
 
   /* ------------------------------------------------------------------ */
+  /* Routes inside Copilot (Google Routes API)                           */
+  /* ------------------------------------------------------------------ */
+
+  var nav = {
+    active: false, dest: "", avoid: { tolls: false, highways: false },
+    path: [], cum: [], total: 0, steps: [], durationSec: 0,
+    seg: 0, along: 0, off: 0, said: {}, line: null,
+    startedAt: 0, lastCheck: 0, lastReroute: 0, busy: false
+  };
+
+  function decodePolyline(str) {
+    var pts = [], i = 0, lat = 0, lng = 0, b, shift, result;
+    while (i < str.length) {
+      shift = 0; result = 0;
+      do { b = str.charCodeAt(i++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+      lat += (result & 1) ? ~(result >> 1) : (result >> 1);
+      shift = 0; result = 0;
+      do { b = str.charCodeAt(i++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+      lng += (result & 1) ? ~(result >> 1) : (result >> 1);
+      pts.push({ lat: lat / 1e5, lng: lng / 1e5 });
+    }
+    return pts;
+  }
+
+  function fmtDur(sec) {
+    var m = Math.max(1, Math.round(sec / 60));
+    if (m < 60) { return m + " min"; }
+    return Math.floor(m / 60) + " hr " + (m % 60) + " min";
+  }
+  function fmtDist(m) {
+    var mi = m / 1609.344;
+    if (mi < 0.19) { return Math.max(50, Math.round(m * 3.28084 / 50) * 50) + " ft"; }
+    return (mi < 10 ? mi.toFixed(1) : String(Math.round(mi))) + " mi";
+  }
+  function fmtClock(ms) {
+    var d = new Date(ms), h = d.getHours(), m = d.getMinutes();
+    return (h % 12 === 0 ? 12 : h % 12) + ":" + (m < 10 ? "0" : "") + m + (h < 12 ? " AM" : " PM");
+  }
+  /* Distances the way a person says them. */
+  function sayDist(m) {
+    if (m >= 1200) {
+      var half = Math.round(m / 1609.344 * 2) / 2;
+      if (half === 1) { return "1 mile"; }
+      return (half % 1 === 0 ? String(half) : Math.floor(half) + " and a half") + " miles";
+    }
+    if (m >= 600) { return "half a mile"; }
+    if (m >= 300) { return "a quarter mile"; }
+    return Math.max(100, Math.round(m * 3.28084 / 100) * 100) + " feet";
+  }
+
+  function routeRequest(dest, avoid) {
+    if (!settings.gkey) { return Promise.reject(new Error("Routes need the Google key in Settings.")); }
+    if (pos.lat === null) { return Promise.reject(new Error("Your position is not known yet.")); }
+    if ((usage().routes || 0) >= ROUTE_CAP) { return Promise.reject(new Error("This month's free routing allowance is used up.")); }
+    addUsage("routes", 1);
+    var origin = { location: { latLng: { latitude: pos.lat, longitude: pos.lon } } };
+    if (pos.heading !== null && pos.speed !== null && pos.speed > 3) { origin.location.heading = Math.round(pos.heading) % 360; }
+    return fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "X-Goog-Api-Key": settings.gkey,
+        "X-Goog-FieldMask": "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline," +
+          "routes.legs.steps.distanceMeters,routes.legs.steps.navigationInstruction"
+      },
+      body: JSON.stringify({
+        origin: origin,
+        destination: { address: dest },
+        travelMode: "DRIVE",
+        routingPreference: "TRAFFIC_AWARE",
+        computeAlternativeRoutes: false,
+        routeModifiers: { avoidTolls: !!avoid.tolls, avoidHighways: !!avoid.highways, avoidFerries: false },
+        languageCode: "en-US",
+        units: "IMPERIAL"
+      })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { throw new Error((j.error && j.error.message) || ("Google answered " + r.status)); }
+        var route = j.routes && j.routes[0];
+        if (!route || !route.polyline || !route.polyline.encodedPolyline) { throw new Error("No drivable route was found to " + dest + "."); }
+        var path = decodePolyline(route.polyline.encodedPolyline);
+        if (path.length < 2) { throw new Error("No drivable route was found to " + dest + "."); }
+        var steps = [];
+        (route.legs || []).forEach(function (leg) {
+          (leg.steps || []).forEach(function (st) {
+            steps.push({
+              dist: Number(st.distanceMeters) || 0,
+              text: (st.navigationInstruction && st.navigationInstruction.instructions) ? String(st.navigationInstruction.instructions).split("\n")[0] : ""
+            });
+          });
+        });
+        return {
+          path: path, steps: steps,
+          durationSec: parseInt(String(route.duration || "0"), 10) || 0,
+          distM: Number(route.distanceMeters) || 0
+        };
+      });
+    });
+  }
+
+  function adoptRoute(r) {
+    nav.path = r.path;
+    nav.cum = [0];
+    for (var i = 1; i < r.path.length; i++) {
+      nav.cum.push(nav.cum[i - 1] + haversine(r.path[i - 1].lat, r.path[i - 1].lng, r.path[i].lat, r.path[i].lng));
+    }
+    nav.total = nav.cum[nav.cum.length - 1] || 1;
+    /* Each step ends where its distance runs out. Scale so the steps add up to the drawn line. */
+    var sum = 0;
+    r.steps.forEach(function (st) { sum += st.dist; });
+    var scale = sum > 0 ? nav.total / sum : 1, run = 0;
+    nav.steps = r.steps.map(function (st) { run += st.dist * scale; return { end: run, text: st.text }; });
+    nav.durationSec = r.durationSec || Math.round(nav.total / 13);
+    nav.seg = 0; nav.along = 0; nav.off = 0; nav.said = {};
+    nav.startedAt = Date.now();
+    nav.lastCheck = Date.now();
+    drawRoute();
+  }
+
+  function drawRoute() {
+    if (nav.line) { try { nav.line.setMap(null); } catch (e) { /* ignore */ } nav.line = null; }
+    if (!map.obj || !nav.active || !window.google || !window.google.maps || !window.google.maps.Polyline) { return; }
+    try {
+      nav.line = new window.google.maps.Polyline({
+        path: nav.path, map: map.obj, strokeColor: "#19b37d", strokeOpacity: 0.95, strokeWeight: 8, clickable: false
+      });
+    } catch (e) { nav.line = null; }
+  }
+
+  /* Starts a route. Resolves to a one-line summary. Rejects with a readable reason. */
+  function startRoute(dest, avoid) {
+    avoid = avoid || nav.avoid;
+    return routeRequest(dest, avoid).then(function (r) {
+      nav.active = true;
+      nav.dest = dest;
+      nav.avoid = { tolls: !!avoid.tolls, highways: !!avoid.highways };
+      adoptRoute(r);
+      $("nav").hidden = false;
+      $("action").hidden = true;
+      navTick();
+      var first = nav.steps.length && nav.steps[0].text ? " " + nav.steps[0].text + "." : "";
+      return fmtDur(nav.durationSec) + ", " + fmtDist(nav.total) + ", arriving about " + fmtClock(Date.now() + nav.durationSec * 1000) + "." + first;
+    });
+  }
+
+  function endRoute() {
+    nav.active = false;
+    nav.dest = "";
+    if (nav.line) { try { nav.line.setMap(null); } catch (e) { /* ignore */ } nav.line = null; }
+    $("nav").hidden = true;
+  }
+  $("nav-end").addEventListener("click", function () { endRoute(); });
+
+  /* Where the truck sits on the route: distance travelled along it and distance off to the side. */
+  function locateOnRoute() {
+    var p = nav.path, best = Infinity, bestAlong = nav.along, bestSeg = nav.seg;
+    var k = Math.cos(pos.lat * Math.PI / 180) * 111320, ky = 110540;
+    var scan = function (from, to) {
+      for (var i = Math.max(0, from); i < Math.min(p.length - 1, to); i++) {
+        var ax = (p[i].lng - pos.lon) * k, ay = (p[i].lat - pos.lat) * ky;
+        var bx = (p[i + 1].lng - pos.lon) * k, by = (p[i + 1].lat - pos.lat) * ky;
+        var dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+        var t = len2 > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+        var cx = ax + t * dx, cy = ay + t * dy, d = Math.sqrt(cx * cx + cy * cy);
+        if (d < best) { best = d; bestSeg = i; bestAlong = nav.cum[i] + t * (nav.cum[i + 1] - nav.cum[i]); }
+      }
+    };
+    scan(nav.seg - 15, nav.seg + 250);
+    if (best > 80) { scan(0, p.length - 1); }
+    return { off: best, along: bestAlong, seg: bestSeg };
+  }
+
+  function sayNav(line, urgent) {
+    if (talkState !== "idle" || speaking) { if (urgent) { pendingSay = line; } return; }
+    speak(line);
+  }
+
+  function reroute(reason) {
+    if (nav.busy || !nav.active) { return; }
+    nav.busy = true;
+    nav.lastReroute = Date.now();
+    var before = remainingSec();
+    routeRequest(nav.dest, nav.avoid).then(function (r) {
+      if (!nav.active) { return; }
+      adoptRoute(r);
+      if (reason === "off") { sayNav("Rerouting. " + (nav.steps.length && nav.steps[0].text ? nav.steps[0].text + "." : ""), true); }
+      else if (before - r.durationSec >= 120) { sayNav("Traffic changed. The updated route saves about " + fmtDur(before - r.durationSec) + ".", false); }
+      navTick();
+    }).catch(function () { /* keep the current route and try again on the next check */ })
+      .then(function () { nav.busy = false; });
+  }
+
+  function remainingSec() {
+    if (!nav.active) { return 0; }
+    return Math.max(0, Math.round(nav.durationSec * (1 - nav.along / nav.total)));
+  }
+
+  /* Runs on every position fix while a route is active. */
+  function navTick() {
+    if (!nav.active || pos.lat === null) { return; }
+    var here = locateOnRoute();
+    var now = Date.now();
+    var goodFix = pos.acc !== null && pos.acc <= 40;
+
+    if (here.off > 55 && goodFix) { nav.off++; } else if (here.off <= 55) { nav.off = 0; nav.seg = here.seg; nav.along = Math.max(nav.along - 30, here.along); }
+    if (nav.off >= 3 && now - nav.lastReroute > 12000) { nav.off = 0; reroute("off"); }
+    if (now - nav.lastCheck > 180000 && !nav.busy && pos.speed !== null && pos.speed > 2) { nav.lastCheck = now; reroute("traffic"); }
+
+    var left = Math.max(0, nav.total - nav.along);
+    if (left < 35) {
+      var where = nav.dest;
+      endRoute();
+      sayNav("You have arrived at " + where + ".", true);
+      return;
+    }
+
+    /* The step being driven is the first one that ends ahead. The next turn is the step after it. */
+    var cur = 0;
+    while (cur < nav.steps.length - 1 && nav.steps[cur].end <= nav.along + 8) { cur++; }
+    var next = cur + 1 < nav.steps.length ? nav.steps[cur + 1] : null;
+    var toTurn = next ? Math.max(0, nav.steps[cur].end - nav.along) : left;
+    var turnText = next ? (next.text || "Continue") : "Arrive at " + nav.dest;
+
+    $("nav-dist").textContent = fmtDist(toTurn);
+    $("nav-text").textContent = turnText;
+    $("nav-eta").textContent = fmtDur(remainingSec()) + ", " + fmtDist(left) + ", arrive " + fmtClock(now + remainingSec() * 1000);
+
+    var v = pos.speed === null ? 0 : pos.speed;
+    var key = String(cur + 1);
+    var mark = nav.said[key] || (nav.said[key] = {});
+    var nowDist = Math.max(45, v * 4.5);
+    var prepDist = v >= 20 ? 1609 : 480;
+    if (!mark.now && toTurn <= nowDist) {
+      mark.now = true; mark.prep = true;
+      /* The arrival line covers the last stretch, so the final step is not read twice. */
+      if (next) { sayNav(turnText + ".", true); }
+    } else if (!mark.prep && toTurn <= prepDist && toTurn > nowDist * 2 && now - nav.startedAt > 8000) {
+      mark.prep = true;
+      sayNav("In " + sayDist(toTurn) + ", " + turnText.charAt(0).toLowerCase() + turnText.slice(1) + ".", false);
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Conversation log                                                    */
   /* ------------------------------------------------------------------ */
 
@@ -682,8 +930,21 @@
     },
     {
       name: "route_to",
-      description: "Start driving directions in the Maps app to a specific address or named place.",
-      input_schema: { type: "object", properties: { destination: { type: "string", description: "A full address or a place name with its city." } }, required: ["destination"] }
+      description: "Start turn-by-turn driving directions inside this dashboard to an address or named place. Shows the route on the dashboard map, speaks the turns, and keeps checking traffic for a faster way. Use for any request to navigate, route, or get directions somewhere.",
+      input_schema: {
+        type: "object",
+        properties: {
+          destination: { type: "string", description: "A full address, or a place name with its city." },
+          avoid_tolls: { type: "boolean", description: "True if the driver asked to avoid tolls." },
+          avoid_highways: { type: "boolean", description: "True if the driver asked to avoid highways." }
+        },
+        required: ["destination"]
+      }
+    },
+    {
+      name: "end_route",
+      description: "Stop the current route guidance.",
+      input_schema: { type: "object", properties: {} }
     }
   ];
 
@@ -699,13 +960,22 @@
       forecast: weather.next.map(function (n) { return n.name + ": " + n.text; }),
       active_weather_alerts: weather.alerts.map(function (a) { return a.event + (a.headline ? " (" + clip(a.headline, 160) + ")" : ""); }),
       vehicle: "2022 Toyota 4Runner. No live vehicle data is connected yet, so fuel level, tire pressure and trouble codes are unknown.",
-      maps_app: settings.maps === "google" ? "Google Maps" : "Apple Maps"
+      maps_app: settings.maps === "google" ? "Google Maps" : "Apple Maps",
+      navigation: nav.active ? {
+        destination: nav.dest,
+        time_left: fmtDur(remainingSec()),
+        distance_left: fmtDist(Math.max(0, nav.total - nav.along)),
+        arrival: fmtClock(Date.now() + remainingSec() * 1000),
+        next_turn: $("nav-text").textContent + " in " + $("nav-dist").textContent,
+        avoiding_tolls: nav.avoid.tolls, avoiding_highways: nav.avoid.highways
+      } : "no route running"
     };
     return [
       "You are Copilot, a voice assistant running on a dashboard mounted in a vehicle. The person talking to you is driving" + (settings.name ? " and goes by " + settings.name : "") + ".",
       "Your reply is read aloud by a speech synthesizer. Write plain spoken sentences only: no markdown, no lists, no symbols, no emoji, no URLs. Spell out anything a voice would stumble on.",
       "Keep answers short, normally one to three sentences. Lead with the answer. If more detail would help, give the short version and offer the rest.",
       "Never ask the driver to read, type or look at the screen for long. When a place or route is requested, call the matching tool instead of describing how to get there.",
+      "Routes run inside this dashboard, which speaks each turn by itself. After starting one, confirm it in a single sentence with the time and arrival, and do not read out the turns. Never tell the driver to open another app for directions.",
       "You cannot see email, calendar, messages or live vehicle data from this dashboard yet. If asked for those, say so in one sentence and offer what you can do.",
       "If the driver describes a warning light or a car problem, explain what it usually means, how urgent it is, and whether it is safe to keep driving. Say plainly when they should pull over.",
       settings.persona === "butler"
@@ -737,16 +1007,32 @@
     });
   }
 
+  /* Every tool resolves to a short line that goes back to Claude. */
   function runTool(name, input) {
-    if (name === "find_nearby" && input && input.query) {
-      var openedA = offerMaps("find", String(input.query), false);
-      return openedA ? "Maps opened with results for " + input.query + "." : "A button to open Maps with results for " + input.query + " is now on the dashboard. The driver needs to tap it once.";
+    input = input || {};
+    if (name === "find_nearby" && input.query) {
+      var opened = offerMaps("find", String(input.query), false);
+      return Promise.resolve(opened ? "Maps opened with results for " + input.query + "."
+        : "A button to open Maps with results for " + input.query + " is now on the dashboard. The driver needs to tap it once.");
     }
-    if (name === "route_to" && input && input.destination) {
-      var openedB = offerMaps("route", String(input.destination), false);
-      return openedB ? "Maps opened with directions to " + input.destination + "." : "A button to start directions to " + input.destination + " is now on the dashboard. The driver needs to tap it once.";
+    if (name === "route_to" && input.destination) {
+      var dest = String(input.destination);
+      var avoid = { tolls: !!input.avoid_tolls, highways: !!input.avoid_highways };
+      return startRoute(dest, avoid).then(function (summary) {
+        return "Route to " + dest + " is running on the dashboard. " + summary;
+      }).catch(function (e) {
+        /* No key, no position or no route: fall back to the Maps app so the driver is never stranded. */
+        var fellBack = offerMaps("route", dest, false);
+        return "The dashboard could not start that route (" + clip(e && e.message, 140) + "). " +
+          (fellBack ? "Maps opened with directions instead." : "A button to open it in Maps is on the dashboard instead.");
+      });
     }
-    return "That action is not available.";
+    if (name === "end_route") {
+      if (!nav.active) { return Promise.resolve("No route was running."); }
+      endRoute();
+      return Promise.resolve("Route guidance stopped.");
+    }
+    return Promise.resolve("That action is not available.");
   }
 
   function ask(text) {
@@ -773,11 +1059,14 @@
         if (res.stop_reason === "tool_use" && uses.length && rounds < 3) {
           rounds++;
           working.push({ role: "assistant", content: blocks });
-          working.push({
-            role: "user",
-            content: uses.map(function (u) { return { type: "tool_result", tool_use_id: u.id, content: runTool(u.name, u.input) }; })
+          return Promise.all(uses.map(function (u) {
+            return runTool(u.name, u.input)
+              .catch(function (e) { return "That failed: " + clip(e && e.message, 140); })
+              .then(function (line) { return { type: "tool_result", tool_use_id: u.id, content: line }; });
+          })).then(function (results) {
+            working.push({ role: "user", content: results });
+            return step();
           });
-          return step();
         }
         return said;
       });
@@ -839,13 +1128,176 @@
       state === "speaking" ? "Speaking" : "Talk";
   }
 
+  /* iPadOS switches the built-in recognizer off inside Home Screen web apps, and in Safari it can go
+     deaf after audio plays. So on iPad and iPhone, Copilot records the question itself and sends it
+     to Google for transcription. Other browsers keep using the built-in recognizer. */
+  var IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  var recorder = { stop: null };
+
+  function canRecord() {
+    return !!(settings.gkey && navigator.mediaDevices && navigator.mediaDevices.getUserMedia &&
+      (window.AudioContext || window.webkitAudioContext));
+  }
+  function useRecorder() { return canRecord() && (IS_IOS || !SR); }
+
   function listenOnce() {
-    if (!SR) { addMsg("note", "This browser cannot listen. Type your message instead."); return; }
     hush();
+    if (useRecorder()) {
+      if ((usage().stt || 0) >= STT_CAP) {
+        addMsg("note", "This month's free listening minutes are used up. Type your message until next month.");
+        return;
+      }
+      pauseWake();
+      setTalk("listening");
+      recordOnce();
+      return;
+    }
+    if (!SR) {
+      addMsg("note", settings.gkey ? "This browser cannot listen. Type your message instead."
+        : "Listening needs the Google key. Add it in Settings, or type your message.");
+      return;
+    }
     var wasWake = wakeOn;
     pauseWake();
     setTalk("listening");
     if (wasWake) { setTimeout(beginListen, 300); } else { beginListen(); }
+  }
+
+  /* Turns the recorded chunks into 16 kHz 16-bit audio, the format Google asks for. */
+  function toPcm16(chunks, total, rate) {
+    var all = new Float32Array(total), at = 0;
+    for (var c = 0; c < chunks.length; c++) { all.set(chunks[c], at); at += chunks[c].length; }
+    var ratio = rate / 16000;
+    var n = Math.floor(total / ratio);
+    var out = new Int16Array(n);
+    for (var i = 0; i < n; i++) {
+      var from = Math.floor(i * ratio), to = Math.min(total, Math.floor((i + 1) * ratio));
+      var sum = 0, count = 0;
+      for (var j = from; j < to; j++) { sum += all[j]; count++; }
+      var v = count ? sum / count : 0;
+      out[i] = Math.max(-32768, Math.min(32767, Math.round(v * 32767)));
+    }
+    return out;
+  }
+
+  function pcmToBase64(pcm) {
+    var bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength), bin = "";
+    for (var i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    }
+    return window.btoa(bin);
+  }
+
+  function transcribe(pcm) {
+    return fetch("https://speech.googleapis.com/v1/speech:recognize?key=" + encodeURIComponent(settings.gkey), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        config: { encoding: "LINEAR16", sampleRateHertz: 16000, languageCode: "en-US", enableAutomaticPunctuation: true },
+        audio: { content: pcmToBase64(pcm) }
+      })
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { throw new Error((j.error && j.error.message) || ("Google answered " + r.status)); }
+        return (j.results || []).map(function (x) {
+          return x.alternatives && x.alternatives[0] ? x.alternatives[0].transcript : "";
+        }).join(" ").replace(/\s+/g, " ").trim();
+      });
+    });
+  }
+
+  function recordOnce() {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    var ctx = null, stream = null, node = null, source = null;
+    var chunks = [], total = 0, done = false;
+    var startedAt = 0, speechAt = 0, lastLoud = 0, floorSum = 0, floorN = 0;
+    var draft = addMsg("me", "Listening");
+
+    function cleanup() {
+      recorder.stop = null;
+      try { if (node) { node.disconnect(); node.onaudioprocess = null; } } catch (e) { /* ignore */ }
+      try { if (source) { source.disconnect(); } } catch (e) { /* ignore */ }
+      try { if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); } } catch (e) { /* ignore */ }
+      try { if (ctx && ctx.close) { ctx.close(); } } catch (e) { /* ignore */ }
+      if (draft && draft.parentNode) { draft.parentNode.removeChild(draft); }
+    }
+
+    function finish(reason) {
+      if (done) { return; }
+      done = true;
+      var rate = ctx ? ctx.sampleRate : 48000;
+      cleanup();
+      if (reason === "silent" || !speechAt || !total) {
+        setTalk("idle");
+        resumeWake();
+        addMsg("note", "I did not hear anything. Tap Talk and try again.");
+        return;
+      }
+      setTalk("thinking");
+      var pcm = toPcm16(chunks, total, rate);
+      addUsage("stt", Math.ceil(pcm.length / 16000));
+      transcribe(pcm).then(function (text) {
+        if (!text) {
+          setTalk("idle");
+          resumeWake();
+          addMsg("note", "I could not make out the words. Tap Talk and try again.");
+          return;
+        }
+        ask(text);
+      }).catch(function (e) {
+        setTalk("idle");
+        resumeWake();
+        addMsg("note", "Listening failed: " + clip(e && e.message, 160));
+      });
+    }
+
+    function fail(e) {
+      if (done) { return; }
+      done = true;
+      cleanup();
+      setTalk("idle");
+      resumeWake();
+      var denied = e && (e.name === "NotAllowedError" || e.name === "SecurityError");
+      addMsg("note", denied
+        ? "The microphone is blocked. Allow the microphone for Copilot, then tap Talk again."
+        : "The microphone could not start: " + clip(e && e.message, 120));
+    }
+
+    recorder.stop = function () { finish("tap"); };
+
+    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } }).then(function (got) {
+      if (done) { got.getTracks().forEach(function (t) { t.stop(); }); return; }
+      stream = got;
+      ctx = new AC();
+      var begin = function () {
+        if (done) { return; }
+        source = ctx.createMediaStreamSource(stream);
+        node = ctx.createScriptProcessor(4096, 1, 1);
+        startedAt = Date.now();
+        node.onaudioprocess = function (ev) {
+          if (done) { return; }
+          var data = ev.inputBuffer.getChannelData(0);
+          chunks.push(new Float32Array(data));
+          total += data.length;
+          var sum = 0;
+          for (var i = 0; i < data.length; i++) { sum += data[i] * data[i]; }
+          var rms = Math.sqrt(sum / data.length);
+          var now = Date.now(), elapsed = now - startedAt;
+          /* The first moments set the background level, so road noise does not count as speech. */
+          if (elapsed < 450) { floorSum += rms; floorN++; return; }
+          var floor = floorN ? floorSum / floorN : 0;
+          var loud = rms > Math.max(0.014, floor * 2.2);
+          if (loud) { lastLoud = now; if (!speechAt) { speechAt = now; draft.textContent = "Listening, go ahead"; } }
+          if (speechAt && now - lastLoud > 1400) { finish("pause"); }
+          else if (!speechAt && elapsed > 7000) { finish("silent"); }
+          else if (elapsed > 20000) { finish("limit"); }
+        };
+        source.connect(node);
+        node.connect(ctx.destination);
+      };
+      if (ctx.state === "suspended" && ctx.resume) { ctx.resume().then(begin, begin); } else { begin(); }
+    }).catch(fail);
   }
 
   function beginListen() {
@@ -860,7 +1312,9 @@
     rec.onerror = function (ev) {
       failed = true;
       if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-        addMsg("note", "Microphone access is off. Allow it for this page in Settings, then try again.");
+        addMsg("note", "This browser blocked listening. Add the Google key in Settings so Copilot can record instead.");
+      } else if (ev.error && ev.error !== "aborted" && ev.error !== "no-speech") {
+        addMsg("note", "Listening failed: " + ev.error);
       }
     };
     rec.onend = function () {
@@ -873,6 +1327,7 @@
   }
 
   $("talk").addEventListener("click", function () {
+    if (talkState === "listening" && recorder.stop) { recorder.stop(); return; }
     if (talkState === "listening" && rec) { try { rec.stop(); } catch (e) { /* already stopped */ } return; }
     if (talkState === "thinking") { return; }
     listenOnce();
@@ -893,7 +1348,7 @@
   }
 
   function resumeWake() {
-    if (!settings.wake || !SR || !started) { return; }
+    if (!settings.wake || !SR || !started || useRecorder()) { return; }
     setTimeout(function () {
       if (!settings.wake || wakeOn || speaking || talkState !== "idle" || document.visibilityState !== "visible") { return; }
       startWake();
@@ -955,12 +1410,26 @@
     });
   });
 
-  $("open-route").addEventListener("click", function () { $("route-dest").value = ""; openDialog($("dlg-route")); });
+  $("open-route").addEventListener("click", function () {
+    $("route-dest").value = "";
+    $("route-tolls").checked = nav.avoid.tolls;
+    $("route-highways").checked = nav.avoid.highways;
+    openDialog($("dlg-route"));
+  });
   $("route-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
     var dest = $("route-dest").value.trim();
+    var avoid = { tolls: $("route-tolls").checked, highways: $("route-highways").checked };
     closeDialog($("dlg-route"));
-    if (dest) { offerMaps("route", dest, true); }
+    if (!dest) { return; }
+    addMsg("me", "Route to " + dest);
+    startRoute(dest, avoid).then(function (summary) {
+      addMsg("ai", "Route set. " + summary);
+      speak("Route set. " + summary);
+    }).catch(function (e) {
+      addMsg("note", "Could not start the route here: " + clip(e && e.message, 160));
+      offerMaps("route", dest, false);
+    });
   });
 
   $("open-vehicle").addEventListener("click", function () { openDialog($("dlg-vehicle")); });

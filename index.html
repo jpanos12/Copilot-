@@ -58,6 +58,18 @@
     </svg>
   </div>
 
+  <!-- Turn guidance. Shown only while a route is running. -->
+  <section class="nav" id="nav" aria-label="Route guidance" hidden>
+    <div class="nav-turn">
+      <span class="nav-dist" id="nav-dist"></span>
+      <span class="nav-text" id="nav-text"></span>
+    </div>
+    <div class="nav-foot">
+      <span class="nav-eta" id="nav-eta"></span>
+      <button class="nav-end" type="button" id="nav-end">End route</button>
+    </div>
+  </section>
+
   <section class="cluster" aria-label="Speed and heading">
     <div class="speed">
       <span class="speed-num" id="speed">0</span>
@@ -132,9 +144,17 @@
     <label class="field">Address or place
       <input type="text" id="route-dest" autocomplete="off" placeholder="Navy Pier, Chicago">
     </label>
+    <label class="check">
+      <input type="checkbox" id="route-tolls">
+      <span>Avoid tolls</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" id="route-highways">
+      <span>Avoid highways</span>
+    </label>
     <div class="sheet-actions">
       <button class="plain-btn" type="button" data-close>Cancel</button>
-      <button class="sign sign-guide" type="submit">Open in Maps</button>
+      <button class="sign sign-guide" type="submit">Start route</button>
     </div>
   </form>
 </dialog>
