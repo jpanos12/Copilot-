@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "2.2";
+  var VERSION = "3.0";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -34,6 +34,9 @@
   var VOICE_CAP = 900000, MAP_CAP = 9000;
   var STT_CAP = 55 * 60;      /* seconds of transcription a month (Google gives 60 minutes free) */
   var ROUTE_CAP = 4500;       /* route calculations a month (Google gives 5,000 free) */
+  var PLACES_CAP = 900;       /* place searches a month (Google gives 1,000 free) */
+  var FUEL_CAP = 900;         /* gas price searches a month (Google gives 1,000 free) */
+  var MAX_STOPS = 9;          /* stops on one route, the last being the destination */
   function monthKey() { var d = new Date(); return d.getFullYear() + "-" + (d.getMonth() + 1); }
   function usage() {
     var u = store.get("copilot.usage", {});
@@ -720,7 +723,7 @@
   $("action-go").addEventListener("click", function () { setTimeout(function () { $("action").hidden = true; }, 600); });
 
   Array.prototype.forEach.call(document.querySelectorAll("[data-find]"), function (b) {
-    b.addEventListener("click", function () { offerMaps("find", b.getAttribute("data-find"), true); });
+    b.addEventListener("click", function () { findFromTap(b.getAttribute("data-find")); });
   });
 
   /* ------------------------------------------------------------------ */
@@ -729,10 +732,39 @@
 
   var nav = {
     active: false, dest: "", avoid: { tolls: false, highways: false },
+    stops: [],                 /* in driving order; the last one is the destination */
+    legEnds: [],               /* distance along the route where each stop is reached */
     path: [], cum: [], total: 0, steps: [], durationSec: 0,
-    seg: 0, along: 0, off: 0, said: {}, line: null,
+    seg: 0, along: 0, off: 0, said: {}, line: null, pins: [],
     startedAt: 0, lastCheck: 0, lastReroute: 0, busy: false
   };
+
+  function toStop(x) {
+    if (x && typeof x === "object") { return x; }
+    var text = String(x || "").trim();
+    return { name: text.split(",")[0].trim() || text, addr: text };
+  }
+  function stopLabel(st) { return st ? (st.name || st.addr || "your stop") : "your stop"; }
+  function waypoint(st) {
+    if (st.placeId) { return { placeId: st.placeId }; }
+    if (typeof st.lat === "number" && typeof st.lon === "number") { return { location: { latLng: { latitude: st.lat, longitude: st.lon } } }; }
+    return { address: st.addr || st.name };
+  }
+
+  function encodePolyline(pts) {
+    var out = "", plat = 0, plng = 0;
+    var put = function (v) {
+      v = v < 0 ? ~(v << 1) : (v << 1);
+      while (v >= 0x20) { out += String.fromCharCode((0x20 | (v & 0x1f)) + 63); v >>= 5; }
+      out += String.fromCharCode(v + 63);
+    };
+    for (var i = 0; i < pts.length; i++) {
+      var lat = Math.round(pts[i].lat * 1e5), lng = Math.round(pts[i].lng * 1e5);
+      put(lat - plat); put(lng - plng);
+      plat = lat; plng = lng;
+    }
+    return out;
+  }
 
   function decodePolyline(str) {
     var pts = [], i = 0, lat = 0, lng = 0, b, shift, result;
@@ -774,42 +806,51 @@
     return Math.max(100, Math.round(m * 3.28084 / 100) * 100) + " feet";
   }
 
-  function routeRequest(dest, avoid) {
+  function routeRequest(stops, avoid) {
+    var last = stops[stops.length - 1];
     if (!settings.gkey) { return Promise.reject(new Error("Routes need the Google key in Settings.")); }
     if (pos.lat === null) { return Promise.reject(new Error("Your position is not known yet.")); }
+    if (!last) { return Promise.reject(new Error("No destination was given.")); }
+    if (stops.length > MAX_STOPS) { return Promise.reject(new Error("A route holds up to " + MAX_STOPS + " stops.")); }
     if ((usage().routes || 0) >= ROUTE_CAP) { return Promise.reject(new Error("This month's free routing allowance is used up.")); }
     addUsage("routes", 1);
     var origin = { location: { latLng: { latitude: pos.lat, longitude: pos.lon } } };
     if (pos.heading !== null && pos.speed !== null && pos.speed > 3) { origin.location.heading = Math.round(pos.heading) % 360; }
+    var body = {
+      origin: origin,
+      destination: waypoint(last),
+      travelMode: "DRIVE",
+      routingPreference: "TRAFFIC_AWARE",
+      computeAlternativeRoutes: false,
+      routeModifiers: { avoidTolls: !!avoid.tolls, avoidHighways: !!avoid.highways, avoidFerries: false },
+      languageCode: "en-US",
+      units: "IMPERIAL"
+    };
+    if (stops.length > 1) { body.intermediates = stops.slice(0, -1).map(waypoint); }
     return fetch("https://routes.googleapis.com/directions/v2:computeRoutes", {
       method: "POST",
       headers: {
         "content-type": "application/json",
         "X-Goog-Api-Key": settings.gkey,
         "X-Goog-FieldMask": "routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline," +
-          "routes.legs.steps.distanceMeters,routes.legs.steps.navigationInstruction"
+          "routes.legs.distanceMeters,routes.legs.steps.distanceMeters,routes.legs.steps.navigationInstruction"
       },
-      body: JSON.stringify({
-        origin: origin,
-        destination: { address: dest },
-        travelMode: "DRIVE",
-        routingPreference: "TRAFFIC_AWARE",
-        computeAlternativeRoutes: false,
-        routeModifiers: { avoidTolls: !!avoid.tolls, avoidHighways: !!avoid.highways, avoidFerries: false },
-        languageCode: "en-US",
-        units: "IMPERIAL"
-      })
+      body: JSON.stringify(body)
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok) { throw new Error((j.error && j.error.message) || ("Google answered " + r.status)); }
         var route = j.routes && j.routes[0];
-        if (!route || !route.polyline || !route.polyline.encodedPolyline) { throw new Error("No drivable route was found to " + dest + "."); }
+        var missing = "No drivable route was found" + (stops.length > 1 ? " through those stops." : " to " + stopLabel(last) + ".");
+        if (!route || !route.polyline || !route.polyline.encodedPolyline) { throw new Error(missing); }
         var path = decodePolyline(route.polyline.encodedPolyline);
-        if (path.length < 2) { throw new Error("No drivable route was found to " + dest + "."); }
+        if (path.length < 2) { throw new Error(missing); }
         var steps = [];
-        (route.legs || []).forEach(function (leg) {
-          (leg.steps || []).forEach(function (st) {
+        (route.legs || []).forEach(function (leg, li) {
+          var list = leg.steps || [];
+          if (!list.length) { list = [{ distanceMeters: Number(leg.distanceMeters) || 0 }]; }
+          list.forEach(function (st) {
             steps.push({
+              leg: li,
               dist: Number(st.distanceMeters) || 0,
               text: (st.navigationInstruction && st.navigationInstruction.instructions) ? String(st.navigationInstruction.instructions).split("\n")[0] : ""
             });
@@ -835,7 +876,13 @@
     var sum = 0;
     r.steps.forEach(function (st) { sum += st.dist; });
     var scale = sum > 0 ? nav.total / sum : 1, run = 0;
-    nav.steps = r.steps.map(function (st) { run += st.dist * scale; return { end: run, text: st.text }; });
+    nav.steps = r.steps.map(function (st) { run += st.dist * scale; return { end: run, text: st.text, leg: st.leg || 0 }; });
+    /* Where each stop is reached: the end of the last step of its leg. */
+    nav.legEnds = [];
+    nav.steps.forEach(function (st) { nav.legEnds[st.leg] = st.end; });
+    for (var q = 0; q < nav.stops.length; q++) { if (typeof nav.legEnds[q] !== "number") { nav.legEnds[q] = q ? nav.legEnds[q - 1] : nav.total; } }
+    nav.legEnds.length = nav.stops.length;
+    nav.legEnds[nav.legEnds.length - 1] = nav.total;
     nav.durationSec = r.durationSec || Math.round(nav.total / 13);
     nav.seg = 0; nav.along = 0; nav.off = 0; nav.said = {};
     nav.startedAt = Date.now();
@@ -843,39 +890,151 @@
     drawRoute();
   }
 
-  function drawRoute() {
+  function clearRouteArt() {
     if (nav.line) { try { nav.line.setMap(null); } catch (e) { /* ignore */ } nav.line = null; }
-    if (!map.obj || !nav.active || !window.google || !window.google.maps || !window.google.maps.Polyline) { return; }
+    nav.pins.forEach(function (m) { try { m.setMap(null); } catch (e) { /* ignore */ } });
+    nav.pins = [];
+  }
+
+  function pointAt(dist) {
+    for (var i = 1; i < nav.cum.length; i++) { if (nav.cum[i] >= dist) { return nav.path[i]; } }
+    return nav.path[nav.path.length - 1];
+  }
+
+  function drawRoute() {
+    clearRouteArt();
+    var g = window.google && window.google.maps;
+    if (!map.obj || !nav.active || !g || !g.Polyline) { return; }
     try {
-      nav.line = new window.google.maps.Polyline({
+      nav.line = new g.Polyline({
         path: nav.path, map: map.obj, strokeColor: "#19b37d", strokeOpacity: 0.95, strokeWeight: 8, clickable: false
       });
     } catch (e) { nav.line = null; }
+    if (!g.Marker) { return; }
+    /* A numbered pin at every stop, so the order is visible on the map. */
+    nav.legEnds.forEach(function (end, i) {
+      try {
+        nav.pins.push(new g.Marker({
+          position: pointAt(end), map: map.obj, clickable: false,
+          label: { text: String(i + 1), color: "#ffffff", fontWeight: "700" },
+          title: stopLabel(nav.stops[i])
+        }));
+      } catch (e) { /* pins are optional */ }
+    });
   }
 
-  /* Starts a route. Resolves to a one-line summary. Rejects with a readable reason. */
-  function startRoute(dest, avoid) {
+  function finalLabel() { return stopLabel(nav.stops[nav.stops.length - 1]); }
+  function arrivalLine() { return "arriving about " + fmtClock(Date.now() + remainingSec() * 1000); }
+
+  /* Puts a list of stops on the road. Everything that changes the route goes through here. */
+  function navApply(stops, avoid) {
     avoid = avoid || nav.avoid;
-    return routeRequest(dest, avoid).then(function (r) {
+    stops = stops.map(toStop);
+    return routeRequest(stops, avoid).then(function (r) {
       nav.active = true;
-      nav.dest = dest;
+      nav.stops = stops;
+      nav.dest = stops[stops.length - 1].addr || stops[stops.length - 1].name || "";
       nav.avoid = { tolls: !!avoid.tolls, highways: !!avoid.highways };
       adoptRoute(r);
       $("nav").hidden = false;
       $("action").hidden = true;
+      renderStops();
       navTick();
-      var first = nav.steps.length && nav.steps[0].text ? " " + nav.steps[0].text + "." : "";
-      return fmtDur(nav.durationSec) + ", " + fmtDist(nav.total) + ", arriving about " + fmtClock(Date.now() + nav.durationSec * 1000) + "." + first;
+      return r;
     });
+  }
+
+  /* Starts a route. Resolves to a one-line summary. Rejects with a readable reason. */
+  function startRoute(dest, avoid) {
+    return navApply([toStop(dest)], avoid).then(function () {
+      var first = nav.steps.length && nav.steps[0].text ? " " + nav.steps[0].text + "." : "";
+      return fmtDur(nav.durationSec) + ", " + fmtDist(nav.total) + ", " + arrivalLine() + "." + first;
+    });
+  }
+
+  /* Adds a stop. With no position it goes in just before the destination, as a stop on the way. */
+  function navAddStop(stop, position) {
+    stop = toStop(stop);
+    if (!nav.active) {
+      return startRoute(stop).then(function (summary) { return "Route to " + stopLabel(stop) + " started. " + summary; });
+    }
+    /* Already on the list: move it if a position was asked for, otherwise say where it is. */
+    var same = function (x) {
+      return (stop.placeId && x.placeId === stop.placeId) || (!!stop.addr && sameDest(x.addr, stop.addr));
+    };
+    for (var e = 0; e < nav.stops.length; e++) {
+      if (same(nav.stops[e])) {
+        if (position && Math.round(position) !== e + 1) { return navMoveStop(e + 1, position); }
+        return Promise.resolve(stopLabel(stop) + " is already stop " + (e + 1) + " of " + nav.stops.length + ".");
+      }
+    }
+    if (nav.stops.length >= MAX_STOPS) { return Promise.reject(new Error("A route holds up to " + MAX_STOPS + " stops. Remove one first.")); }
+    var list = nav.stops.slice();
+    var at = position ? Math.max(0, Math.min(list.length, Math.round(position) - 1)) : list.length - 1;
+    var before = remainingSec();
+    list.splice(at, 0, stop);
+    return navApply(list).then(function () {
+      var added = nav.durationSec - before;
+      return stopLabel(stop) + " is stop " + (at + 1) + " of " + list.length + "." +
+        (added >= 60 ? " It adds about " + fmtDur(added) + "." : "") +
+        " You reach " + finalLabel() + " " + arrivalLine() + ".";
+    });
+  }
+
+  function navRemoveStop(position) {
+    var at = Math.round(position) - 1;
+    if (!nav.active || at < 0 || at >= nav.stops.length) { return Promise.reject(new Error("There is no stop " + position + ".")); }
+    var gone = nav.stops[at];
+    if (nav.stops.length === 1) { endRoute(); return Promise.resolve("Route ended."); }
+    var list = nav.stops.slice();
+    list.splice(at, 1);
+    return navApply(list).then(function () {
+      return "Removed " + stopLabel(gone) + ". " + stopsLine() + " You reach " + finalLabel() + " " + arrivalLine() + ".";
+    });
+  }
+
+  function navMoveStop(from, to) {
+    var a = Math.round(from) - 1, b = Math.round(to) - 1;
+    if (!nav.active || a < 0 || a >= nav.stops.length) { return Promise.reject(new Error("There is no stop " + from + ".")); }
+    b = Math.max(0, Math.min(nav.stops.length - 1, b));
+    if (a === b) { return Promise.resolve(stopsLine()); }
+    var list = nav.stops.slice();
+    list.splice(b, 0, list.splice(a, 1)[0]);
+    return navApply(list).then(function () {
+      return stopsLine() + " You reach " + finalLabel() + " " + arrivalLine() + ".";
+    });
+  }
+
+  function stopsLine() {
+    if (!nav.active) { return "No route is running."; }
+    return "Stops in order: " + nav.stops.map(function (st, i) { return (i + 1) + ". " + stopLabel(st); }).join("; ") + ".";
   }
 
   function endRoute() {
     nav.active = false;
     nav.dest = "";
-    if (nav.line) { try { nav.line.setMap(null); } catch (e) { /* ignore */ } nav.line = null; }
+    nav.stops = [];
+    nav.legEnds = [];
+    clearRouteArt();
     $("nav").hidden = true;
+    renderStops();
   }
   $("nav-end").addEventListener("click", function () { endRoute(); });
+
+  /* A point measured against the route: how far along it sits and how far off to the side. */
+  function projectOnRoute(lat, lon) {
+    var p = nav.path, best = Infinity, along = 0;
+    var k = Math.cos(lat * Math.PI / 180) * 111320, ky = 110540;
+    for (var i = 0; i < p.length - 1; i++) {
+      var ax = (p[i].lng - lon) * k, ay = (p[i].lat - lat) * ky;
+      var bx = (p[i + 1].lng - lon) * k, by = (p[i + 1].lat - lat) * ky;
+      var dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+      var t = len2 > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+      var cx = ax + t * dx, cy = ay + t * dy, d = Math.sqrt(cx * cx + cy * cy);
+      if (d < best) { best = d; along = nav.cum[i] + t * (nav.cum[i + 1] - nav.cum[i]); }
+    }
+    return { off: best, along: along };
+  }
 
   /* Where the truck sits on the route: distance travelled along it and distance off to the side. */
   function locateOnRoute() {
@@ -906,9 +1065,12 @@
     nav.busy = true;
     nav.lastReroute = Date.now();
     var before = remainingSec();
-    routeRequest(nav.dest, nav.avoid).then(function (r) {
-      if (!nav.active) { return; }
+    var asked = nav.stops.slice();
+    routeRequest(asked, nav.avoid).then(function (r) {
+      /* The stops changed while this was in flight: the newer request owns the route. */
+      if (!nav.active || asked.length !== nav.stops.length || asked.some(function (st, i) { return st !== nav.stops[i]; })) { return; }
       adoptRoute(r);
+      renderStops();
       if (reason === "off") { sayNav("Rerouting. " + (nav.steps.length && nav.steps[0].text ? nav.steps[0].text + "." : ""), true); }
       else if (before - r.durationSec >= 120) { sayNav("Traffic changed. The updated route saves about " + fmtDur(before - r.durationSec) + ".", false); }
       navTick();
@@ -932,9 +1094,21 @@
     if (nav.off >= 3 && now - nav.lastReroute > 12000) { nav.off = 0; reroute("off"); }
     if (now - nav.lastCheck > 180000 && !nav.busy && pos.speed !== null && pos.speed > 2) { nav.lastCheck = now; reroute("traffic"); }
 
+    /* Reached a stop that is not the last: say so, drop it, and carry on to the next. */
+    if (nav.stops.length > 1 && nav.legEnds.length > 1 && nav.along >= nav.legEnds[0] - 35 && !nav.busy) {
+      var done = nav.stops.shift();
+      nav.legEnds.shift();
+      var arrived = "You have arrived at " + stopLabel(done) + ". Next stop: " + stopLabel(nav.stops[0]) + ".";
+      addMsg("ai", arrived);
+      sayNav(arrived, true);
+      renderStops();
+      reroute("stop");
+      return;
+    }
+
     var left = Math.max(0, nav.total - nav.along);
     if (left < 35) {
-      var where = nav.dest;
+      var where = finalLabel();
       endRoute();
       sayNav("You have arrived at " + where + ".", true);
       return;
@@ -945,11 +1119,15 @@
     while (cur < nav.steps.length - 1 && nav.steps[cur].end <= nav.along + 8) { cur++; }
     var next = cur + 1 < nav.steps.length ? nav.steps[cur + 1] : null;
     var toTurn = next ? Math.max(0, nav.steps[cur].end - nav.along) : left;
-    var turnText = next ? (next.text || "Continue") : "Arrive at " + nav.dest;
+    /* The end of a leg is an arrival at a stop, not a turn. */
+    var legEnd = !!next && next.leg !== nav.steps[cur].leg;
+    var turnText = legEnd ? "Arrive at " + stopLabel(nav.stops[0])
+      : next ? (next.text || "Continue") : "Arrive at " + finalLabel();
 
     $("nav-dist").textContent = fmtDist(toTurn);
     $("nav-text").textContent = turnText;
     $("nav-eta").textContent = fmtDur(remainingSec()) + ", " + fmtDist(left) + ", arrive " + fmtClock(now + remainingSec() * 1000);
+    $("nav-stops").textContent = nav.stops.length > 1 ? "Stops " + nav.stops.length : "Add stop";
 
     var v = pos.speed === null ? 0 : pos.speed;
     var key = String(cur + 1);
@@ -959,12 +1137,247 @@
     if (!mark.now && toTurn <= nowDist) {
       mark.now = true; mark.prep = true;
       /* The arrival line covers the last stretch, so the final step is not read twice. */
-      if (next) { sayNav(turnText + ".", true); }
+      if (next && !legEnd) { sayNav(turnText + ".", true); }
     } else if (!mark.prep && toTurn <= prepDist && toTurn > nowDist * 2 && now - nav.startedAt > 8000) {
       mark.prep = true;
       sayNav("In " + sayDist(toTurn) + ", " + turnText.charAt(0).toLowerCase() + turnText.slice(1) + ".", false);
     }
   }
+
+  /* ------------------------------------------------------------------ */
+  /* Places and stops, inside the dashboard                              */
+  /* ------------------------------------------------------------------ */
+
+  var found = { list: [], query: "", along: false };
+  var PLACE_FIELDS = "places.id,places.displayName,places.formattedAddress,places.shortFormattedAddress,places.location," +
+    "places.rating,places.userRatingCount,places.currentOpeningHours.openNow";
+  var PLACE_FIELDS_BASIC = "places.id,places.displayName,places.formattedAddress,places.location";
+
+  /* The road still ahead, thinned out, as the encoded line Google's search takes. */
+  function routeAhead(maxMeters) {
+    var pts = [{ lat: pos.lat, lng: pos.lon }];
+    var limit = maxMeters ? nav.along + maxMeters : Infinity;
+    for (var i = Math.min(nav.seg + 1, nav.path.length - 1); i < nav.path.length; i++) {
+      pts.push(nav.path[i]);
+      if (nav.cum[i] > limit) { break; }
+    }
+    if (pts.length > 300) {
+      var keep = [], stride = pts.length / 300;
+      for (var j = 0; j < 300; j++) { keep.push(pts[Math.floor(j * stride)]); }
+      keep.push(pts[pts.length - 1]);
+      pts = keep;
+    }
+    return encodePolyline(pts);
+  }
+
+  /* Finds places near the truck, or along the road ahead when a route is running. */
+  function placeSearch(query, opts) {
+    opts = opts || {};
+    query = String(query || "").trim();
+    if (!query) { return Promise.reject(new Error("Nothing to search for.")); }
+    if (!settings.gkey) { return Promise.reject(new Error("Place search needs the Google key in Settings.")); }
+    if (pos.lat === null) { return Promise.reject(new Error("Your position is not known yet.")); }
+    var gas = /\b(gas|fuel|petrol|diesel|gasoline)\b/i.test(query);
+    var kind = gas ? "fuel" : "places", cap = gas ? FUEL_CAP : PLACES_CAP;
+    if ((usage()[kind] || 0) >= cap) { return Promise.reject(new Error("This month's free place searches are used up.")); }
+    var along = nav.active && nav.path.length > 1;
+    var within = Number(opts.withinMiles) > 0 ? Number(opts.withinMiles) * 1609.344 : 0;
+    var body = { textQuery: query, pageSize: 12, languageCode: "en" };
+    if (opts.openNow) { body.openNow = true; }
+    if (along) {
+      body.searchAlongRouteParameters = { polyline: { encodedPolyline: routeAhead(within) } };
+    } else {
+      body.locationBias = { circle: { center: { latitude: pos.lat, longitude: pos.lon }, radius: within ? Math.min(50000, within) : 10000 } };
+      body.rankPreference = "DISTANCE";
+    }
+    var call = function (fields) {
+      addUsage(kind, 1);
+      return fetch("https://places.googleapis.com/v1/places:searchText", {
+        method: "POST",
+        headers: { "content-type": "application/json", "X-Goog-Api-Key": settings.gkey, "X-Goog-FieldMask": fields },
+        body: JSON.stringify(body)
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (!r.ok) { var err = new Error((j.error && j.error.message) || ("Google answered " + r.status)); err.status = r.status; throw err; }
+          return j.places || [];
+        });
+      });
+    };
+    return call(PLACE_FIELDS + (gas ? ",places.fuelOptions" : "")).catch(function (e) {
+      /* If Google rejects a detail field, fall back to names and addresses so search still works. */
+      if (e.status === 400) { return call(PLACE_FIELDS_BASIC); }
+      throw e;
+    }).then(function (raw) {
+      var list = raw.map(function (p) {
+        var loc = p.location || {};
+        var item = {
+          placeId: p.id || "",
+          name: clip((p.displayName && p.displayName.text) || "", 80) || "Unnamed place",
+          addr: clip(p.shortFormattedAddress || p.formattedAddress || "", 140),
+          lat: Number(loc.latitude), lon: Number(loc.longitude),
+          rating: typeof p.rating === "number" ? p.rating : null,
+          open: p.currentOpeningHours && typeof p.currentOpeningHours.openNow === "boolean" ? p.currentOpeningHours.openNow : null,
+          price: null, ahead: null, away: null
+        };
+        ((p.fuelOptions && p.fuelOptions.fuelPrices) || []).forEach(function (f) {
+          if (f.type === "REGULAR_UNLEADED" && f.price) { item.price = Number(f.price.units || 0) + Number(f.price.nanos || 0) / 1e9; }
+        });
+        if (!isFinite(item.lat) || !isFinite(item.lon)) { return null; }
+        item.away = haversine(pos.lat, pos.lon, item.lat, item.lon);
+        if (along) { item.ahead = projectOnRoute(item.lat, item.lon).along - nav.along; }
+        return item;
+      }).filter(Boolean);
+      if (along) {
+        var front = list.filter(function (p) { return p.ahead > -150 && (!within || p.ahead <= within); });
+        if (front.length) { list = front; }
+      }
+      var far = function (p) { return along ? p.ahead : p.away; };
+      if (opts.sort === "cheapest_gas") {
+        list.sort(function (a, b) { return (a.price === null ? 1e9 : a.price) - (b.price === null ? 1e9 : b.price) || far(a) - far(b); });
+      } else if (opts.sort === "best_rated") {
+        list.sort(function (a, b) { return (b.rating || 0) - (a.rating || 0) || far(a) - far(b); });
+      } else {
+        list.sort(function (a, b) { return far(a) - far(b); });
+      }
+      found.list = list.slice(0, 6);
+      found.query = query;
+      found.along = along;
+      return found.list;
+    });
+  }
+
+  function placeFacts(p) {
+    var bits = [];
+    if (p.price !== null) { bits.push("regular $" + p.price.toFixed(2)); }
+    bits.push(p.ahead !== null ? (p.ahead < 80 ? "right here" : fmtDist(p.ahead) + " ahead") : fmtDist(p.away) + " away");
+    if (p.open !== null) { bits.push(p.open ? "open" : "closed"); }
+    if (p.rating !== null) { bits.push("rated " + p.rating.toFixed(1)); }
+    return bits;
+  }
+
+  function showPlaces() {
+    var list = $("places-list");
+    list.textContent = "";
+    $("places-title").textContent = found.query.charAt(0).toUpperCase() + found.query.slice(1) + (found.along ? " along your route" : " near you");
+    found.list.forEach(function (p, i) {
+      var li = document.createElement("li");
+      li.className = "place";
+      var num = document.createElement("span"); num.className = "place-num"; num.textContent = String(i + 1);
+      var name = document.createElement("span"); name.className = "place-name"; name.textContent = p.name;
+      var sub = document.createElement("span"); sub.className = "place-sub";
+      var facts = placeFacts(p);
+      var lead = document.createElement("b"); lead.textContent = facts[0];
+      sub.appendChild(lead);
+      sub.appendChild(document.createTextNode((facts.length > 1 ? ", " + facts.slice(1).join(", ") : "") + (p.addr ? ". " + p.addr : "")));
+      var btns = document.createElement("span"); btns.className = "place-btns";
+      var pick = document.createElement("button");
+      pick.type = "button"; pick.className = "place-pick";
+      pick.textContent = nav.active ? "Add stop" : "Go";
+      pick.setAttribute("aria-label", (nav.active ? "Add stop: " : "Go to ") + p.name);
+      pick.addEventListener("click", function () { pickPlace(i, true); });
+      btns.appendChild(pick);
+      li.appendChild(num); li.appendChild(name); li.appendChild(sub); li.appendChild(btns);
+      list.appendChild(li);
+    });
+    $("places-note").hidden = found.list.length > 0;
+    $("places-note").textContent = found.list.length ? "" : "Nothing found for that.";
+    if (!$("dlg-places").open) { openDialog($("dlg-places")); }
+  }
+
+  function hidePlaces() { if ($("dlg-places").open) { closeDialog($("dlg-places")); } }
+
+  /* Uses a search result: a new stop when a route is running, otherwise the destination. */
+  function pickPlace(i, aloud) {
+    var p = found.list[i];
+    if (!p) { return Promise.reject(new Error("That result is not on the list.")); }
+    hidePlaces();
+    if ($("dlg-stops").open) { closeDialog($("dlg-stops")); }
+    var stop = { name: p.name, addr: p.addr, placeId: p.placeId, lat: p.lat, lon: p.lon };
+    var was = nav.active;
+    if (aloud) { addMsg("me", (was ? "Add stop: " : "Route to ") + p.name); }
+    var run = navAddStop(stop);
+    if (aloud) {
+      run.then(function (line) { addMsg("ai", line); speak(line); })
+        .catch(function (e) { addMsg("note", "Could not " + (was ? "add that stop: " : "start that route: ") + clip(e && e.message, 160)); });
+    }
+    return run;
+  }
+
+  /* A tap on Gas, Food or Coffee. Results open here, never in another app. */
+  function findFromTap(query) {
+    if (!settings.gkey) { offerMaps("find", query, true); return; }
+    addMsg("me", "Find " + query + (nav.active ? " along my route" : " near me"));
+    placeSearch(query, {}).then(function (list) {
+      if (!list.length) { addMsg("note", "Nothing found for " + query + (nav.active ? " along the route." : " nearby.")); return; }
+      showPlaces();
+    }).catch(function (e) { addMsg("note", "Search failed: " + clip(e && e.message, 160)); });
+  }
+
+  /* ---- The stops sheet ---- */
+
+  var stopsBusy = false;
+
+  function renderStops() {
+    var list = $("stops-list");
+    if (!list) { return; }
+    list.textContent = "";
+    nav.stops.forEach(function (st, i) {
+      var li = document.createElement("li");
+      li.className = "stop";
+      var num = document.createElement("span"); num.className = "stop-num"; num.textContent = String(i + 1);
+      var name = document.createElement("span"); name.className = "stop-name"; name.textContent = stopLabel(st);
+      var sub = document.createElement("span"); sub.className = "stop-sub";
+      sub.textContent = (i === nav.stops.length - 1 ? "Destination" : "Stop " + (i + 1)) + (st.addr && st.addr !== stopLabel(st) ? ". " + st.addr : "");
+      var btns = document.createElement("span"); btns.className = "stop-btns";
+      var mk = function (label, text, off, fn, danger) {
+        var b = document.createElement("button");
+        b.type = "button"; b.className = "stop-btn" + (danger ? " danger" : "");
+        b.textContent = text; b.setAttribute("aria-label", label + ": " + stopLabel(st));
+        b.disabled = off || stopsBusy;
+        b.addEventListener("click", fn);
+        btns.appendChild(b);
+      };
+      mk("Move earlier", "↑", i === 0, function () { stopsDo(navMoveStop(i + 1, i)); });
+      mk("Move later", "↓", i === nav.stops.length - 1, function () { stopsDo(navMoveStop(i + 1, i + 2)); });
+      mk("Remove", "✕", false, function () { stopsDo(navRemoveStop(i + 1)); }, true);
+      li.appendChild(num); li.appendChild(name); li.appendChild(sub); li.appendChild(btns);
+      list.appendChild(li);
+    });
+    $("stops-note").textContent = !nav.active ? "No route is running. Add a place to start one."
+      : stopsBusy ? "Updating the route."
+      : nav.stops.length > 1 ? "The last stop is your destination. Use the arrows to change the order."
+      : "One stop so far. Add another and it goes in before your destination.";
+  }
+
+  /* Runs one change to the stops, keeps the sheet honest while it is in flight, and reports the result. */
+  function stopsDo(run) {
+    stopsBusy = true;
+    renderStops();
+    run.then(function (line) {
+      addMsg("ai", line);
+      speak(line);
+    }).catch(function (e) {
+      addMsg("note", "The stops did not change: " + clip(e && e.message, 160));
+    }).then(function () {
+      stopsBusy = false;
+      renderStops();
+      if (!nav.active && $("dlg-stops").open) { closeDialog($("dlg-stops")); }
+    });
+  }
+
+  $("nav-stops").addEventListener("click", function () { renderStops(); $("stops-in").value = ""; openDialog($("dlg-stops")); });
+  $("stops-form").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var text = $("stops-in").value.trim();
+    if (!text || stopsBusy) { return; }
+    $("stops-in").value = "";
+    $("stops-in").blur();
+    addMsg("me", "Add stop: " + text);
+    stopsDo(navAddStop(text));
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("[data-stop-find]"), function (b) {
+    b.addEventListener("click", function () { findFromTap(b.getAttribute("data-stop-find")); });
+  });
 
   /* ------------------------------------------------------------------ */
   /* Calendar and time to leave                                          */
@@ -1179,8 +1592,8 @@
       addMsg("ai", "Route set. " + summary);
       speak("Route set. " + summary);
     }).catch(function (e) {
-      addMsg("note", "Could not start the route here: " + clip(e && e.message, 160));
-      offerMaps("route", dest, false);
+      addMsg("note", "Could not start the route: " + clip(e && e.message, 160));
+      if (!settings.gkey) { offerMaps("route", dest, false); }
     });
   }
 
@@ -1285,9 +1698,44 @@
 
   var TOOLS = [
     {
-      name: "find_nearby",
-      description: "Show places near the driver in the Maps app, such as gas stations, coffee, food, pharmacies, parking or a named chain. Use for any request to find a kind of place nearby or along the way.",
-      input_schema: { type: "object", properties: { query: { type: "string", description: "What to search for, for example 'gas station' or 'Starbucks'." } }, required: ["query"] }
+      name: "find_places",
+      description: "Search for places inside this dashboard: gas, food, coffee, a named chain, a pharmacy, parking, anything. When a route is running it searches along the road ahead, otherwise near the driver. Results come back numbered and are also shown on screen. Gas results include the regular price when Google has it.",
+      input_schema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "What to look for, for example 'gas station', 'Starbucks' or 'tacos'." },
+          sort: { type: "string", enum: ["nearest", "cheapest_gas", "best_rated"], description: "Order of the results. Leave out for nearest first." },
+          open_now: { type: "boolean", description: "True to list only places open right now." },
+          within_miles: { type: "number", description: "Only look this far ahead on the route, or this far around the driver." }
+        },
+        required: ["query"]
+      }
+    },
+    {
+      name: "add_stop",
+      description: "Add a stop to the running route, or start a route if none is running. Give either the number of a find_places result or a place. With no position the stop goes in before the destination.",
+      input_schema: {
+        type: "object",
+        properties: {
+          result: { type: "integer", description: "Number of a result from the latest find_places list." },
+          place: { type: "string", description: "A full address, or a place name with its city. Use when not picking a search result." },
+          position: { type: "integer", description: "Where it goes in the order, 1 being the next stop. Leave out to place it before the destination." }
+        }
+      }
+    },
+    {
+      name: "move_stop",
+      description: "Change the order of the stops on the running route. Positions count from 1, the next stop. The last position is the destination.",
+      input_schema: {
+        type: "object",
+        properties: { from: { type: "integer" }, to: { type: "integer" } },
+        required: ["from", "to"]
+      }
+    },
+    {
+      name: "remove_stop",
+      description: "Remove one stop from the running route by its position, counting from 1.",
+      input_schema: { type: "object", properties: { position: { type: "integer" } }, required: ["position"] }
     },
     {
       name: "route_to",
@@ -1295,11 +1743,12 @@
       input_schema: {
         type: "object",
         properties: {
-          destination: { type: "string", description: "A full address, or a place name with its city." },
+          destination: { type: "string", description: "A full address, or a place name with its city. Leave out when using result." },
+          result: { type: "integer", description: "Number of a result from the latest find_places list, to drive there instead of naming a place." },
           avoid_tolls: { type: "boolean", description: "True if the driver asked to avoid tolls." },
           avoid_highways: { type: "boolean", description: "True if the driver asked to avoid highways." }
         },
-        required: ["destination"]
+        required: []
       }
     },
     {
@@ -1347,7 +1796,8 @@
       vehicle: "2022 Toyota 4Runner. No live vehicle data is connected yet, so fuel level, tire pressure and trouble codes are unknown.",
       maps_app: settings.maps === "google" ? "Google Maps" : "Apple Maps",
       navigation: nav.active ? {
-        destination: nav.dest,
+        destination: finalLabel(),
+        stops_in_order: nav.stops.map(function (st, i) { return (i + 1) + ". " + stopLabel(st); }),
         time_left: fmtDur(remainingSec()),
         distance_left: fmtDist(Math.max(0, nav.total - nav.along)),
         arrival: fmtClock(Date.now() + remainingSec() * 1000),
@@ -1369,6 +1819,7 @@
       "Keep answers short, normally one to three sentences. Lead with the answer. If more detail would help, give the short version and offer the rest.",
       "Never ask the driver to read, type or look at the screen for long. When a place or route is requested, call the matching tool instead of describing how to get there.",
       "The calendar in the context shows only the next few events. For anything else about the schedule, call get_calendar. For when to leave, call drive_time for the event's place and allow five minutes to park. To drive to an event, call route_to with its place.",
+      "Places, stops and routes all run inside this dashboard. To find gas, food, coffee or any place, call find_places. To add one to the trip, call add_stop. To change the order, call move_stop. Never send the driver to another app.",
       "Routes run inside this dashboard, which speaks each turn by itself. After starting one, confirm it in a single sentence with the time and arrival, and do not read out the turns. Never tell the driver to open another app for directions.",
       "You cannot see email, calendar, messages or live vehicle data from this dashboard yet. If asked for those, say so in one sentence and offer what you can do.",
       "If the driver describes a warning light or a car problem, explain what it usually means, how urgent it is, and whether it is safe to keep driving. Say plainly when they should pull over.",
@@ -1404,10 +1855,48 @@
   /* Every tool resolves to a short line that goes back to Claude. */
   function runTool(name, input) {
     input = input || {};
-    if (name === "find_nearby" && input.query) {
+    if (name === "find_places" && input.query && !settings.gkey) {
+      /* No Google key: the Maps app is the only place results can be shown. */
       var opened = offerMaps("find", String(input.query), false);
       return Promise.resolve(opened ? "Maps opened with results for " + input.query + "."
         : "A button to open Maps with results for " + input.query + " is now on the dashboard. The driver needs to tap it once.");
+    }
+    if (name === "find_places" && input.query) {
+      return placeSearch(String(input.query), { sort: input.sort, openNow: !!input.open_now, withinMiles: input.within_miles }).then(function (list) {
+        if (!list.length) { hidePlaces(); return "Nothing was found for " + input.query + (nav.active ? " along the route ahead." : " nearby."); }
+        showPlaces();
+        return "Found " + (found.along ? "along the route ahead" : "near the driver") + ", also listed on screen:\n" +
+          list.map(function (p, i) { return (i + 1) + ". " + p.name + ": " + placeFacts(p).join(", ") + (p.addr ? ". " + p.addr : ""); }).join("\n") +
+          "\nName the best one or two aloud. When the driver picks, call " + (nav.active ? "add_stop" : "route_to") + " with result set to its number.";
+      }).catch(function (e) { return "The search failed: " + clip(e && e.message, 160); });
+    }
+    if (name === "add_stop") {
+      var run;
+      if (input.result) {
+        if (!found.list[Math.round(input.result) - 1]) { return Promise.resolve("There is no result " + input.result + " on the list. Run find_places again."); }
+        var chosen = found.list[Math.round(input.result) - 1];
+        hidePlaces();
+        run = navAddStop({ name: chosen.name, addr: chosen.addr, placeId: chosen.placeId, lat: chosen.lat, lon: chosen.lon }, input.position);
+      } else if (input.place) {
+        run = navAddStop(String(input.place), input.position);
+      } else {
+        return Promise.resolve("Give a result number or a place.");
+      }
+      return run.catch(function (e) { return "The stop was not added: " + clip(e && e.message, 160); });
+    }
+    if (name === "move_stop") {
+      return navMoveStop(input.from, input.to).catch(function (e) { return "The order did not change: " + clip(e && e.message, 160); });
+    }
+    if (name === "remove_stop") {
+      return navRemoveStop(input.position).catch(function (e) { return "Nothing was removed: " + clip(e && e.message, 160); });
+    }
+    if (name === "route_to" && input.result && found.list[Math.round(input.result) - 1]) {
+      var target = found.list[Math.round(input.result) - 1];
+      hidePlaces();
+      return startRoute({ name: target.name, addr: target.addr, placeId: target.placeId, lat: target.lat, lon: target.lon },
+        { tolls: !!input.avoid_tolls, highways: !!input.avoid_highways }).then(function (summary) {
+        return "Route to " + target.name + " is running on the dashboard. " + summary;
+      }).catch(function (e) { return "The dashboard could not start that route: " + clip(e && e.message, 160); });
     }
     if (name === "route_to" && input.destination) {
       var dest = String(input.destination);
@@ -1415,7 +1904,8 @@
       return startRoute(dest, avoid).then(function (summary) {
         return "Route to " + dest + " is running on the dashboard. " + summary;
       }).catch(function (e) {
-        /* No key, no position or no route: fall back to the Maps app so the driver is never stranded. */
+        if (settings.gkey) { return "The dashboard could not start that route: " + clip(e && e.message, 160); }
+        /* No Google key at all: the Maps app is the only way to give directions. */
         var fellBack = offerMaps("route", dest, false);
         return "The dashboard could not start that route (" + clip(e && e.message, 140) + "). " +
           (fellBack ? "Maps opened with directions instead." : "A button to open it in Maps is on the dashboard instead.");
@@ -2064,8 +2554,8 @@
       addMsg("ai", "Route set. " + summary);
       speak("Route set. " + summary);
     }).catch(function (e) {
-      addMsg("note", "Could not start the route here: " + clip(e && e.message, 160));
-      offerMaps("route", dest, false);
+      addMsg("note", "Could not start the route: " + clip(e && e.message, 160));
+      if (!settings.gkey) { offerMaps("route", dest, false); }
     });
   });
 
