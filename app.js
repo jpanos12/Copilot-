@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "2.0";
+  var VERSION = "2.1";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -16,7 +16,7 @@
     voice: "", rate: "1", alerts: "important", autoopen: false,
     wake: false, wakeword: "jarvis",
     gkey: "", gvoice: "", persona: "standard",
-    calurl: "", calpass: ""
+    calurl: "", calpass: "", calnotify: ""
   };
   var store = {
     get: function (k, fallback) {
@@ -351,6 +351,7 @@
     followMap(false);
     navTick();
     calTick();
+    calHere();
     weather.maybeRefresh();
   }
 
@@ -911,7 +912,7 @@
   var LEAVE_BUFFER_MS = 5 * 60 * 1000;      /* parking and walking in */
   var LEAVE_HEADS_UP_MIN = 15;
 
-  var cal = { events: [], at: 0, loading: false, error: "", plans: {}, timer: null };
+  var cal = { events: [], at: 0, loading: false, error: "", plans: {}, timer: null, hereAt: 0, hereMoving: false };
 
   function calOn() { return !!(settings.calurl && settings.calpass); }
   function calUrlOk(u) { return /^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(String(u || "")); }
@@ -949,32 +950,72 @@
     });
   }
 
-  function calFetch(fromMs, toMs) {
-    if (!calOn()) { return Promise.reject(new Error("The calendar is not connected. Add the calendar link in Settings.")); }
+  /* One request to the bridge. Plain text keeps it a simple request, which Apps Script accepts from a
+     web page. The pairing code travels in the body, never in the address. */
+  function calPost(payload) {
+    if (!settings.calurl) { return Promise.reject(new Error("The calendar is not connected. Add the calendar link in Settings.")); }
     if (!calUrlOk(settings.calurl)) { return Promise.reject(new Error("The calendar link in Settings is not a Web app URL ending in /exec.")); }
-    /* Plain text keeps this a simple request, which Apps Script accepts from a web page. The passcode
-       travels in the body, never in the address. */
+    payload.pass = settings.calpass;
     return fetch(settings.calurl, {
       method: "POST",
       headers: { "content-type": "text/plain;charset=utf-8" },
       redirect: "follow",
-      body: JSON.stringify({ pass: settings.calpass, action: "events", from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString() })
+      body: JSON.stringify(payload)
     }).then(function (r) {
       return r.text().then(function (t) {
         var j = null;
         try { j = JSON.parse(t); } catch (e) { j = null; }
-        if (!j) { throw new Error("The calendar bridge did not answer. Check that it is deployed with access set to Anyone."); }
+        if (!j) { throw new Error("The calendar bridge did not answer. Check that it is deployed as a Web app with access set to Anyone."); }
         if (!j.ok) { throw new Error(j.error || "The calendar bridge refused the request."); }
-        return (j.events || []).map(function (e) {
-          return {
-            id: String(e.id), title: clip(e.title, 120) || "Busy",
-            start: Number(e.start), end: Number(e.end), allDay: !!e.allDay,
-            location: clip(e.location, 200), calendar: clip(e.calendar, 60)
-          };
-        }).filter(function (e) { return isFinite(e.start) && isFinite(e.end); })
-          .sort(function (a, b) { return a.start - b.start; });
+        return j;
       });
     });
+  }
+
+  /* The first save of a calendar link pairs this iPad with the bridge. The code is made here, kept
+     here, and from then on the bridge answers nobody else. */
+  function calPair() {
+    if (!settings.calurl) { return Promise.resolve(); }
+    if (!settings.calpass) {
+      var bytes = new Uint8Array(24), code = "";
+      window.crypto.getRandomValues(bytes);
+      for (var i = 0; i < bytes.length; i++) { code += ("0" + bytes[i].toString(16)).slice(-2); }
+      settings.calpass = code;
+      store.set("copilot.settings", settings);
+    }
+    return calPost({ action: "pair" }).then(function () {
+      return calPost({ action: "config", notify: settings.calnotify });
+    });
+  }
+
+  function calFetch(fromMs, toMs) {
+    if (!calOn()) { return Promise.reject(new Error("The calendar is not connected. Add the calendar link in Settings.")); }
+    return calPost({ action: "events", from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString() }).then(function (j) {
+      return (j.events || []).map(function (e) {
+        return {
+          id: String(e.id), title: clip(e.title, 120) || "Busy",
+          start: Number(e.start), end: Number(e.end), allDay: !!e.allDay,
+          location: clip(e.location, 200), calendar: clip(e.calendar, 60)
+        };
+      }).filter(function (e) { return isFinite(e.start) && isFinite(e.end); })
+        .sort(function (a, b) { return a.start - b.start; });
+    });
+  }
+
+  /* Tells the bridge where the car is and whether it is moving, so it can message the driver about
+     leave times when the car is parked. Sent every two minutes, and sooner when the car stops or starts. */
+  function calHere() {
+    if (!calOn() || !started || pos.lat === null) { return; }
+    var now = Date.now(), moving = pos.speed !== null && pos.speed > 2;
+    if (now - cal.hereAt < 120000 && moving === cal.hereMoving) { return; }
+    if (now - cal.hereAt < 20000) { return; }
+    cal.hereAt = now;
+    cal.hereMoving = moving;
+    calPost({
+      action: "here",
+      lat: Math.round(pos.lat * 1e5) / 1e5, lon: Math.round(pos.lon * 1e5) / 1e5,
+      speed: pos.speed === null ? 0 : Math.round(pos.speed * 10) / 10
+    }).catch(function () { /* the next report covers it */ });
   }
 
   function calRefresh(force) {
@@ -989,6 +1030,11 @@
     }).catch(function (e) {
       cal.at = Date.now() - CAL_REFRESH_MS + 2 * 60 * 1000;   /* try again in two minutes */
       cal.error = clip(e && e.message, 160) || "The calendar could not be read.";
+      /* A bridge that was never paired, for example after a reload mid-setup: pair once, then read. */
+      if (/not paired/i.test(cal.error) && !cal.triedPair) {
+        cal.triedPair = true;
+        calPair().then(function () { cal.at = 0; calRefresh(true); }).catch(function () { /* the error stays on screen */ });
+      }
     }).then(function () {
       cal.loading = false;
       renderAgenda();
@@ -1964,9 +2010,9 @@
   function fillSettings() {
     $("set-key").value = settings.key;
     $("set-calurl").value = settings.calurl;
-    $("set-calpass").value = settings.calpass;
-    $("cal-note").textContent = cal.error ? "Last try: " + cal.error
-      : (calOn() && cal.at ? "Connected. Stored on this iPad only." : "Stored on this iPad only.");
+    $("set-calnotify").value = settings.calnotify;
+    if (cal.error) { $("cal-note").textContent = "Calendar problem: " + cal.error; }
+    else if (calOn() && cal.at) { $("cal-note").textContent = "Calendar connected. When the 4Runner is parked, leave alerts go here. Blank uses your Gmail. Type off to stop them."; }
     $("set-model").value = settings.model;
     $("set-name").value = settings.name;
     $("set-maps").value = settings.maps;
@@ -1996,8 +2042,10 @@
     settings.wakeword = ($("set-wakeword").value.trim() || "jarvis").toLowerCase();
     settings.persona = $("set-persona").value || "standard";
     settings.gkey = $("set-gkey").value.trim();
-    settings.calurl = $("set-calurl").value.trim();
-    settings.calpass = $("set-calpass").value.trim();
+    var newCal = $("set-calurl").value.trim();
+    if (newCal !== settings.calurl) { settings.calpass = ""; }
+    settings.calurl = newCal;
+    settings.calnotify = $("set-calnotify").value.trim();
     settings.gvoice = settings.gkey ? ($("set-gvoice").value || "") : "";
   }
   $("open-settings").addEventListener("click", function () { loadVoices(); fillSettings(); openDialog($("dlg-settings")); });
@@ -2007,6 +2055,7 @@
   $("settings-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
     var oldKey = settings.gkey;
+    var oldCal = settings.calurl, oldNotify = settings.calnotify, oldPass = settings.calpass;
     readSettings();
     store.set("copilot.settings", settings);
     chip("chip-ai", settings.key ? "good" : "off");
@@ -2019,8 +2068,16 @@
     if (useEar()) { earContext(); } else { earStop(); }
     resumeWake();
     cal.at = 0; cal.error = "";
-    if (calOn() && !calUrlOk(settings.calurl)) { addMsg("note", "The calendar link is not a Web app URL ending in /exec. Check it in Settings."); }
-    if (started) { calStart(); } else { renderAgenda(); }
+    if (settings.calurl && (settings.calurl !== oldCal || settings.calnotify !== oldNotify || !oldPass)) {
+      calPair().then(function () {
+        if (settings.calurl !== oldCal || !oldPass) { addMsg("note", "Calendar connected."); }
+        if (started) { calStart(); } else { renderAgenda(); }
+      }).catch(function (e) {
+        cal.error = clip(e && e.message, 180);
+        addMsg("note", "Calendar: " + cal.error);
+        renderAgenda();
+      });
+    } else if (started) { calStart(); } else { renderAgenda(); }
   });
   $("test-voice").addEventListener("click", function () {
     unlockAudio();
