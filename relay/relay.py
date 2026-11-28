@@ -296,6 +296,11 @@ def run():
     by_handle, by_name = contacts()
     book_at, people, people_at, active, fails, answers = time.time(), [], 0, False, 0, []
     log("relay started")
+    try:   # asks macOS once for leave to talk to Messages, so the first real send does not stall
+        r0 = subprocess.run(["/usr/bin/osascript", "-e", 'tell application "Messages" to count of accounts'], capture_output=True, text=True, timeout=120)
+        log("messages access: " + ("ok" if r0.returncode == 0 else "not allowed yet"))
+    except subprocess.TimeoutExpired:
+        log("messages access: no answer to the permission prompt yet")
     while True:
         items = []
         try:
