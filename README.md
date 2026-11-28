@@ -6,3 +6,7 @@ In-car dashboard for a dash-mounted iPad: speed and heading, local weather with 
 - `check.html`: device readiness check
 
 No keys, sign-ins, or personal data are stored in this repository. The API key is entered on the device and kept in that browser only.
+
+## Wake word
+
+On iPad, "Hey Jarvis" is heard on the device by the files in `wake/`. See `wake/NOTICE.md` for their licenses (personal, non-commercial use).

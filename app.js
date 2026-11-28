@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "1.3";
+  var VERSION = "1.4";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -1148,6 +1148,8 @@
         addMsg("note", "This month's free listening minutes are used up. Type your message until next month.");
         return;
       }
+      if (ear.on) { earBegin(false); return; }
+      if (ear.starting) { earStop(); }
       pauseWake();
       setTalk("listening");
       recordOnce();
@@ -1327,6 +1329,7 @@
   }
 
   $("talk").addEventListener("click", function () {
+    if (talkState === "listening" && ear.cap) { earEnd(ear.cap.speechAt ? "tap" : "silent"); return; }
     if (talkState === "listening" && recorder.stop) { recorder.stop(); return; }
     if (talkState === "listening" && rec) { try { rec.stop(); } catch (e) { /* already stopped */ } return; }
     if (talkState === "thinking") { return; }
@@ -1341,6 +1344,218 @@
     if (v.trim() && talkState !== "thinking") { hush(); ask(v); }
   });
 
+  /* Wake word on iPad and iPhone. The built-in recognizer is not available there, so a small model
+     in wake/ hears "Hey Jarvis" on the device. Nothing is sent anywhere until the wake word is heard.
+     After it, the same open microphone records the request and only that clip goes to Google. */
+  var WAKE_SCORE = 0.5;
+  var ear = {
+    on: false, starting: false, stream: null, ctx: null, node: null, source: null,
+    ratio: 3, pos: 0, next: 3, sum: 0, n: 0,
+    frame: new Float32Array(1280), fill: 0,
+    queue: [], busy: false, idleSince: 0, cool: 0,
+    floor: 300, recent: [], cap: null, script: null, told: false, complained: false
+  };
+
+  function useEar() { return !!settings.wake && useRecorder(); }
+
+  function earContext() {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!ear.ctx && AC) { try { ear.ctx = new AC(); } catch (e) { ear.ctx = null; } }
+    if (ear.ctx && ear.ctx.state === "suspended" && ear.ctx.resume) { ear.ctx.resume().catch(function () { /* resumes on capture */ }); }
+    return ear.ctx;
+  }
+
+  function loadWake() {
+    if (!ear.script) {
+      ear.script = new Promise(function (resolve, reject) {
+        if (window.CopilotWake) { resolve(); return; }
+        var el = document.createElement("script");
+        el.src = "wake/wake.js";
+        el.onload = function () { resolve(); };
+        el.onerror = function () { reject(new Error("The wake word files did not download.")); };
+        document.head.appendChild(el);
+      }).catch(function (e) { ear.script = null; throw e; });
+    }
+    return ear.script.then(function () { return window.CopilotWake.load(); });
+  }
+
+  function earStart() {
+    if (ear.on || ear.starting || !useEar() || !started || talkState !== "idle" || document.visibilityState !== "visible") { return; }
+    ear.starting = true;
+    loadWake().then(function () {
+      if (!ear.starting) { return null; }
+      return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
+    }).then(function (got) {
+      if (!got) { return; }
+      var ctx = earContext();
+      if (!ear.starting || !useEar() || !ctx || document.visibilityState !== "visible") {
+        got.getTracks().forEach(function (t) { t.stop(); });
+        ear.starting = false;
+        return;
+      }
+      ear.stream = got;
+      var begin = function () {
+        if (!ear.starting) { got.getTracks().forEach(function (t) { t.stop(); }); return; }
+        ear.source = ctx.createMediaStreamSource(got);
+        ear.node = ctx.createScriptProcessor(2048, 1, 1);
+        ear.ratio = ctx.sampleRate / 16000;
+        ear.pos = 0; ear.next = ear.ratio; ear.sum = 0; ear.n = 0; ear.fill = 0;
+        ear.queue = []; ear.recent = []; ear.idleSince = 0;
+        window.CopilotWake.reset();
+        ear.node.onaudioprocess = earAudio;
+        ear.source.connect(ear.node);
+        ear.node.connect(ctx.destination);
+        got.getTracks().forEach(function (t) {
+          t.onended = function () { if (ear.stream === got) { earStop(); setTimeout(resumeWake, 1500); } };
+        });
+        ear.starting = false;
+        ear.on = true;
+        ear.complained = false;
+        if (!ear.told) { ear.told = true; addMsg("note", "Wake word is on. Say \"Hey Jarvis\", then your request."); }
+      };
+      if (ctx.state === "suspended" && ctx.resume) { ctx.resume().then(begin, begin); } else { begin(); }
+    }).catch(function (e) {
+      ear.starting = false;
+      if (ear.complained) { return; }
+      ear.complained = true;
+      var denied = e && (e.name === "NotAllowedError" || e.name === "SecurityError");
+      addMsg("note", denied
+        ? "Wake word is off: the microphone is blocked. Allow the microphone for Copilot."
+        : "Wake word could not start: " + clip(e && e.message, 140));
+    });
+  }
+
+  function earStop() {
+    var cap = ear.cap;
+    ear.cap = null;
+    ear.on = false;
+    ear.starting = false;
+    try { if (ear.node) { ear.node.onaudioprocess = null; ear.node.disconnect(); } } catch (e) { /* ignore */ }
+    try { if (ear.source) { ear.source.disconnect(); } } catch (e) { /* ignore */ }
+    try { if (ear.stream) { ear.stream.getTracks().forEach(function (t) { t.onended = null; t.stop(); }); } } catch (e) { /* ignore */ }
+    ear.node = null; ear.source = null; ear.stream = null; ear.queue = [];
+    if (cap) {
+      if (cap.draft && cap.draft.parentNode) { cap.draft.parentNode.removeChild(cap.draft); }
+      if (talkState === "listening") { setTalk("idle"); }
+    }
+  }
+
+  /* Brings the microphone down to 16 kHz and cuts it into 80 ms frames. */
+  function earAudio(ev) {
+    var data = ev.inputBuffer.getChannelData(0);
+    for (var i = 0; i < data.length; i++) {
+      ear.sum += data[i]; ear.n++; ear.pos++;
+      if (ear.pos >= ear.next) {
+        ear.frame[ear.fill++] = ear.sum / ear.n * 32767;
+        ear.sum = 0; ear.n = 0; ear.next += ear.ratio;
+        if (ear.fill === 1280) { ear.fill = 0; earFrame(new Float32Array(ear.frame)); }
+      }
+    }
+    if (ear.pos > 1e8) { ear.next -= ear.pos; ear.pos = 0; }
+  }
+
+  function earFrame(f) {
+    var sum = 0;
+    for (var i = 0; i < f.length; i++) { sum += f[i] * f[i]; }
+    var rms = Math.sqrt(sum / f.length);
+    if (ear.cap) { earCapture(f, rms); return; }
+    /* Background level: drops quickly, rises slowly, so road noise is not mistaken for speech. */
+    ear.floor = rms < ear.floor ? ear.floor * 0.8 + rms * 0.2 : ear.floor * 0.995 + rms * 0.005;
+    ear.recent.push(f);
+    if (ear.recent.length > 4) { ear.recent.shift(); }
+    if (talkState !== "idle" || speaking) { ear.idleSince = 0; }
+    else if (!ear.idleSince) { ear.idleSince = Date.now(); }
+    if (ear.queue.length < 8) { ear.queue.push(f); }
+    earPump();
+  }
+
+  function earPump() {
+    if (ear.busy || !ear.queue.length || !window.CopilotWake) { return; }
+    ear.busy = true;
+    window.CopilotWake.feed(ear.queue.shift()).then(function (score) {
+      ear.busy = false;
+      var now = Date.now();
+      if (score >= WAKE_SCORE && ear.on && !ear.cap && talkState === "idle" && !speaking &&
+          ear.idleSince && now - ear.idleSince > 700 && now > ear.cool) {
+        ear.cool = now + 2500;
+        ear.queue = [];
+        earBegin(true);
+        return;
+      }
+      earPump();
+    }, function () { ear.busy = false; });
+  }
+
+  function earChime() {
+    try {
+      var o = ear.ctx.createOscillator(), g = ear.ctx.createGain();
+      o.frequency.value = 880;
+      g.gain.value = 0.12;
+      o.connect(g); g.connect(ear.ctx.destination);
+      o.start();
+      o.stop(ear.ctx.currentTime + 0.09);
+    } catch (e) { /* the tone is optional */ }
+  }
+
+  /* Starts recording a request on the open microphone, after the wake word or a tap on Talk. */
+  function earBegin(byVoice) {
+    if ((usage().stt || 0) >= STT_CAP) {
+      addMsg("note", "This month's free listening minutes are used up. Type your message until next month.");
+      return;
+    }
+    hush();
+    setTalk("listening");
+    ear.cap = {
+      voice: byVoice, chunks: byVoice ? ear.recent.slice(-3) : [],
+      startedAt: Date.now(), speechAt: 0, lastLoud: 0,
+      draft: addMsg("me", byVoice ? "Listening, go ahead" : "Listening")
+    };
+    if (byVoice) { earChime(); }
+  }
+
+  function earCapture(f, rms) {
+    var c = ear.cap, now = Date.now(), elapsed = now - c.startedAt;
+    c.chunks.push(f);
+    /* The first moments are skipped so the tone and the tail of the wake word do not count. */
+    var loud = elapsed > 300 && rms > Math.max(460, ear.floor * 2.2);
+    if (loud) { c.lastLoud = now; if (!c.speechAt) { c.speechAt = now; c.draft.textContent = "Listening, go ahead"; } }
+    if (c.speechAt && now - c.lastLoud > 1400) { earEnd("pause"); }
+    else if (!c.speechAt && elapsed > 6000) { earEnd("silent"); }
+    else if (elapsed > 20000) { earEnd("limit"); }
+  }
+
+  function earEnd(reason) {
+    var c = ear.cap;
+    if (!c) { return; }
+    ear.cap = null;
+    ear.cool = Date.now() + 1500;
+    if (window.CopilotWake) { window.CopilotWake.reset(); }
+    if (c.draft && c.draft.parentNode) { c.draft.parentNode.removeChild(c.draft); }
+    if (reason === "silent" || !c.speechAt) {
+      setTalk("idle");
+      if (!c.voice) { addMsg("note", "I did not hear anything. Tap Talk and try again."); }
+      return;
+    }
+    setTalk("thinking");
+    var pcm = new Int16Array(c.chunks.length * 1280);
+    for (var i = 0; i < c.chunks.length; i++) {
+      for (var j = 0; j < 1280; j++) { pcm[i * 1280 + j] = Math.max(-32768, Math.min(32767, Math.round(c.chunks[i][j]))); }
+    }
+    addUsage("stt", Math.ceil(pcm.length / 16000));
+    transcribe(pcm).then(function (text) {
+      text = String(text || "").replace(/^\s*(?:hey[\s,]+)?jarvis[\s,.!?]*/i, "").trim();
+      if (!text) {
+        setTalk("idle");
+        if (!c.voice) { addMsg("note", "I could not make out the words. Tap Talk and try again."); }
+        return;
+      }
+      ask(text.charAt(0).toUpperCase() + text.slice(1));
+    }).catch(function (e) {
+      setTalk("idle");
+      addMsg("note", "Listening failed: " + clip(e && e.message, 160));
+    });
+  }
+
   /* Wake word. Runs only when switched on in Settings and nothing else is using the mic or speaker. */
   function pauseWake() {
     if (wakeRec && wakeOn) { try { wakeRec.abort(); } catch (e) { /* ignore */ } }
@@ -1348,7 +1563,13 @@
   }
 
   function resumeWake() {
-    if (!settings.wake || !SR || !started || useRecorder()) { return; }
+    if (!settings.wake || !started) { return; }
+    if (IS_IOS && !canRecord()) {
+      if (!ear.complained) { ear.complained = true; addMsg("note", "Wake word needs the Google key. Add it in Settings."); }
+      return;
+    }
+    if (useRecorder()) { setTimeout(earStart, 300); return; }
+    if (!SR) { return; }
     setTimeout(function () {
       if (!settings.wake || wakeOn || speaking || talkState !== "idle" || document.visibilityState !== "visible") { return; }
       startWake();
@@ -1393,7 +1614,7 @@
   }
 
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState === "hidden") { pauseWake(); } else { resumeWake(); }
+    if (document.visibilityState === "hidden") { pauseWake(); earStop(); } else { resumeWake(); }
   });
 
   /* ------------------------------------------------------------------ */
@@ -1445,6 +1666,9 @@
     $("set-autoopen").checked = !!settings.autoopen;
     $("set-wake").checked = !!settings.wake;
     $("set-wakeword").value = settings.wakeword;
+    /* On iPad the wake word is fixed: the on-device model knows "Hey Jarvis". */
+    $("wakeword-field").hidden = IS_IOS;
+    $("wake-title").textContent = IS_IOS ? "Listen for \"Hey Jarvis\"" : "Listen for a wake word";
     $("set-persona").value = settings.persona;
     $("set-gkey").value = settings.gkey;
     fillGoogleVoices(settings.gkey, settings.gvoice);
@@ -1480,6 +1704,7 @@
       if (started) { window.location.reload(); return; }
     }
     pauseWake();
+    if (useEar()) { earContext(); } else { earStop(); }
     resumeWake();
   });
   $("test-voice").addEventListener("click", function () {
@@ -1525,6 +1750,7 @@
     wake.wanted = true;
     holdScreen();
     unlockAudio();
+    if (useEar()) { earContext(); }
     startLocation();
     loadMap();
     /* The first spoken line must come from a tap. This one unlocks every later alert. */

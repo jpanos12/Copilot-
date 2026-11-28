@@ -253,10 +253,10 @@
 
     <label class="check">
       <input type="checkbox" id="set-wake">
-      <span>Listen for a wake word <em>Experimental. Keeps the microphone on, which can lower music quality over car Bluetooth.</em></span>
+      <span><span id="wake-title">Listen for a wake word</span> <em>Keeps the microphone on. On iPad this needs the Google key, and iPadOS can lower or pause music from other apps while it is on.</em></span>
     </label>
 
-    <label class="field">Wake word
+    <label class="field" id="wakeword-field">Wake word
       <input type="text" id="set-wakeword" autocomplete="off" autocapitalize="off" placeholder="jarvis">
     </label>
 
