@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "1.1";
+  var VERSION = "1.2";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -27,6 +27,21 @@
   };
   var settings = Object.assign({}, DEFAULTS, store.get("copilot.settings", {}));
   var seenAlerts = store.get("copilot.alerts.seen", []);
+
+  /* Free-allowance guard. Google gives 1,000,000 voice characters and 10,000 map loads a month
+     at no charge. Copilot stops short of both and falls back, so this iPad cannot run past them. */
+  var VOICE_CAP = 900000, MAP_CAP = 9000;
+  function monthKey() { var d = new Date(); return d.getFullYear() + "-" + (d.getMonth() + 1); }
+  function usage() {
+    var u = store.get("copilot.usage", {});
+    if (u.month !== monthKey()) { u = { month: monthKey(), chars: 0, maps: 0 }; }
+    return u;
+  }
+  function addUsage(kind, n) {
+    var u = usage();
+    u[kind] = (u[kind] || 0) + n;
+    store.set("copilot.usage", u);
+  }
 
   /* ------------------------------------------------------------------ */
   /* Small helpers                                                       */
@@ -228,7 +243,12 @@
       if (opts && opts.onCloudError) { opts.onCloudError(why); }
       systemSay(text, gen, finish, opts);
     };
+    if (usage().chars + text.length > VOICE_CAP) {
+      fallBack("This month's free voice allowance is used up, so the iPad voice takes over until next month.");
+      return;
+    }
     synthRequest(text, gkey, gvoice, rate).then(function (b64) {
+      addUsage("chars", text.length);
       if (gen !== speakGen) { return; }
       var bin = window.atob(b64), bytes = new Uint8Array(bin.length);
       for (var i = 0; i < bin.length; i++) { bytes[i] = bin.charCodeAt(i); }
@@ -283,7 +303,9 @@
         var names = (j.voices || []).filter(function (v) { return v.ssmlGender === "MALE"; }).map(function (v) { return v.name; });
         if (!names.length) { throw new Error("no voices returned"); }
         build(names);
-        note.textContent = names.length + " British voices loaded. Pick one, then tap Preview voice.";
+        var u = usage();
+        note.textContent = names.length + " British voices loaded. Pick one, then tap Preview voice. Used this month: " +
+          u.chars.toLocaleString("en-US") + " of 1,000,000 free voice characters, " + u.maps + " of 10,000 free map loads.";
       });
     }).catch(function (e) {
       note.textContent = "Google did not return the voice list: " + clip(e.message, 120);
@@ -395,6 +417,12 @@
 
   function loadMap() {
     if (!settings.gkey || map.obj || map.loading || map.failed) { return; }
+    if (usage().maps >= MAP_CAP) {
+      map.failed = true;
+      addMsg("note", "This month's free map allowance is used up. The map returns next month.");
+      return;
+    }
+    addUsage("maps", 1);
     map.loading = true;
     window.__copilotMapReady = function () { map.loading = false; initMap(); };
     /* Google calls this by name when the key is refused. */
