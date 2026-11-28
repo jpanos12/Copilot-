@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "3.0";
+  var VERSION = "3.1";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -2276,7 +2276,7 @@
       ear.script = new Promise(function (resolve, reject) {
         if (window.CopilotWake) { resolve(); return; }
         var el = document.createElement("script");
-        el.src = "wake/wake.js";
+        el.src = "wake/wake.js?v=" + VERSION;
         el.onload = function () { resolve(); };
         el.onerror = function () { reject(new Error("The wake word files did not download.")); };
         document.head.appendChild(el);
@@ -2644,6 +2644,37 @@
       onCloudError: function (why) { note.textContent = "That voice did not play, so the iPad voice was used. " + why; }
     });
   });
+  /* ---- Staying on the current release ----
+     The page, its script and its styles carry a version. If the iPad is holding an old copy of any
+     of them, Copilot reloads itself once from the network instead of running mismatched parts. */
+  function freshLoad(tag) {
+    try { window.sessionStorage.setItem("copilot.reloaded", tag); } catch (e) { /* ignore */ }
+    window.location.replace(window.location.pathname + "?v=" + encodeURIComponent(tag) + "&t=" + Date.now());
+  }
+  function reloadedFor() {
+    try { return window.sessionStorage.getItem("copilot.reloaded") || ""; } catch (e) { return ""; }
+  }
+  var updateTold = false;
+  function checkVersion() {
+    fetch("version.txt?t=" + Date.now(), { cache: "no-store" }).then(function (r) { return r.ok ? r.text() : ""; }).then(function (t) {
+      t = String(t).trim();
+      if (!/^[\d.]{1,12}$/.test(t) || t === VERSION) { return; }
+      if (!started && reloadedFor() !== t) { freshLoad(t); return; }
+      if (started && !updateTold) {
+        updateTold = true;
+        addMsg("note", "A Copilot update is ready. When parked, open Settings and tap Reload Copilot.");
+      }
+    }).catch(function () { /* offline: try again later */ });
+  }
+  (function () {
+    var page = document.body.getAttribute("data-version") || "";
+    $("about").textContent = "Copilot " + VERSION + (page && page !== VERSION ? " (page " + page + ")" : "");
+    if (page && page !== VERSION && reloadedFor() !== "page:" + VERSION) { freshLoad("page:" + VERSION); return; }
+    checkVersion();
+    window.setInterval(function () { if (document.visibilityState === "visible") { checkVersion(); } }, 30 * 60 * 1000);
+  })();
+  $("reload").addEventListener("click", function () { freshLoad("manual-" + Date.now()); });
+
   $("wipe").addEventListener("click", function () {
     store.del("copilot.settings");
     store.del("copilot.alerts.seen");

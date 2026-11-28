@@ -12,10 +12,10 @@
 <meta name="robots" content="noindex">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="app.css?v=3.1">
 <title>Copilot</title>
 </head>
-<body>
+<body data-version="3.1">
 
 <!-- Start screen: one tap unlocks voice, location and the wake lock -->
 <div class="start" id="start">
@@ -314,8 +314,10 @@
     <div class="sheet-actions sheet-actions-wrap">
       <button class="plain-btn" type="button" id="test-voice">Preview voice</button>
       <a class="plain-btn" href="check.html">Run device check</a>
+      <button class="plain-btn" type="button" id="reload">Reload Copilot</button>
       <button class="plain-btn danger" type="button" id="wipe">Erase saved data</button>
     </div>
+    <p class="fine" id="about"></p>
     <div class="sheet-actions">
       <button class="plain-btn" type="button" data-close>Cancel</button>
       <button class="sign sign-guide" type="submit">Save</button>
@@ -323,6 +325,6 @@
   </form>
 </dialog>
 
-<script src="app.js"></script>
+<script src="app.js?v=3.1"></script>
 </body>
 </html>
