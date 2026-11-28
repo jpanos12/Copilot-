@@ -12,10 +12,10 @@
 <meta name="robots" content="noindex">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="app.css?v=4.0">
+<link rel="stylesheet" href="app.css?v=4.1">
 <title>Copilot</title>
 </head>
-<body data-version="4.0">
+<body data-version="4.1">
 
 <!-- Start screen: one tap unlocks voice, location and the wake lock -->
 <div class="start" id="start">
@@ -327,6 +327,14 @@
       <button class="plain-btn" type="button" id="reload">Reload Copilot</button>
       <button class="plain-btn danger" type="button" id="wipe">Erase saved data</button>
     </div>
+    <label class="field">Backup
+      <input type="text" id="set-backup" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste a backup here to restore">
+      <span class="fine" id="backup-note">A backup holds all of these settings, keys included, so a reset never costs you more than one paste.</span>
+    </label>
+    <div class="sheet-actions sheet-actions-wrap">
+      <button class="plain-btn" type="button" id="backup">Copy backup</button>
+      <button class="plain-btn" type="button" id="restore">Restore from backup</button>
+    </div>
     <p class="fine" id="about"></p>
     <div class="sheet-actions">
       <button class="plain-btn" type="button" data-close>Cancel</button>
@@ -335,6 +343,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=4.0"></script>
+<script src="app.js?v=4.1"></script>
 </body>
 </html>

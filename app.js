@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "4.0";
+  var VERSION = "4.1";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -27,14 +27,18 @@
     set: function (k, v) { try { window.localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* storage full or blocked */ } },
     del: function (k) { try { window.localStorage.removeItem(k); } catch (e) { /* ignore */ } }
   };
-  var settings = Object.assign({}, DEFAULTS, store.get("copilot.settings", {}));
+  var savedSettings = store.get("copilot.settings", null);
+  var settings = Object.assign({}, DEFAULTS, savedSettings || {});
   var seenAlerts = store.get("copilot.alerts.seen", []);
   /* One-time move to the stronger model for conversation. A later choice in Settings is kept. */
   if (settings.brain < 2) {
     settings.model = "claude-sonnet-5-5";
     settings.brain = 2;
-    store.set("copilot.settings", settings);
+    /* Only saved when there were settings to begin with, so defaults never overwrite anything. */
+    if (savedSettings) { store.set("copilot.settings", settings); }
   }
+  /* Ask the browser to keep this page's saved data instead of clearing it under storage pressure. */
+  try { if (navigator.storage && navigator.storage.persist) { navigator.storage.persist().catch(function () { /* ignore */ }); } } catch (e) { /* ignore */ }
 
   /* Free-allowance guard. Google gives 1,000,000 voice characters and 10,000 map loads a month
      at no charge. Copilot stops short of both and falls back, so this iPad cannot run past them. */
@@ -2361,7 +2365,7 @@
       try { if (node) { node.disconnect(); node.onaudioprocess = null; } } catch (e) { /* ignore */ }
       try { if (source) { source.disconnect(); } } catch (e) { /* ignore */ }
       try { if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); } } catch (e) { /* ignore */ }
-      try { if (ctx && ctx.close) { ctx.close(); } } catch (e) { /* ignore */ }
+      try { if (ctx && ctx !== ear.ctx && ctx.close) { ctx.close(); } } catch (e) { /* ignore */ }
       if (draft && draft.parentNode) { draft.parentNode.removeChild(draft); }
     }
 
@@ -2411,7 +2415,10 @@
     navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } }).then(function (got) {
       if (done) { got.getTracks().forEach(function (t) { t.stop(); }); return; }
       stream = got;
-      ctx = new AC();
+      ctx = earContext() || new AC();
+      /* If no sound arrives at all, give up cleanly instead of sitting on Listening. */
+      window.setTimeout(function () { if (!done && !startedAt) { fail(new Error("no sound came from the microphone")); } }, 4000);
+      window.setTimeout(function () { if (!done) { finish(speechAt ? "limit" : "silent"); } }, 26000);
       var begin = function () {
         if (done) { return; }
         source = ctx.createMediaStreamSource(stream);
@@ -2469,6 +2476,7 @@
   }
 
   $("talk").addEventListener("click", function () {
+    if (useRecorder()) { earContext(); }
     if (talkState === "listening" && ear.cap) { earEnd(ear.cap.speechAt ? "tap" : "silent"); return; }
     if (talkState === "listening" && recorder.stop) { recorder.stop(); return; }
     if (talkState === "listening" && rec) { try { rec.stop(); } catch (e) { /* already stopped */ } return; }
@@ -2888,14 +2896,17 @@
      of them, Copilot reloads itself once from the network instead of running mismatched parts. */
   function freshLoad(tag) {
     try { window.sessionStorage.setItem("copilot.reloaded", tag); } catch (e) { /* ignore */ }
-    window.location.replace(window.location.pathname + "?v=" + encodeURIComponent(tag) + "&t=" + Date.now());
+    /* Refresh the stored copy of the page, then reload the same address. The address never changes:
+       on iPad a changed address can push a Home Screen app out into Safari, where nothing is saved. */
+    var again = function () { window.location.reload(); };
+    fetch(window.location.href, { cache: "reload" }).then(again, again);
   }
   function reloadedFor() {
     try { return window.sessionStorage.getItem("copilot.reloaded") || ""; } catch (e) { return ""; }
   }
   var updateTold = false;
   function checkVersion() {
-    fetch("version.txt?t=" + Date.now(), { cache: "no-store" }).then(function (r) { return r.ok ? r.text() : ""; }).then(function (t) {
+    fetch("release.txt?t=" + Date.now(), { cache: "no-store" }).then(function (r) { return r.ok ? r.text() : ""; }).then(function (t) {
       t = String(t).trim();
       if (!/^[\d.]{1,12}$/.test(t) || t === VERSION) { return; }
       if (!started && reloadedFor() !== t) { freshLoad(t); return; }
@@ -2913,6 +2924,24 @@
     window.setInterval(function () { if (document.visibilityState === "visible") { checkVersion(); } }, 30 * 60 * 1000);
   })();
   $("reload").addEventListener("click", function () { freshLoad("manual-" + Date.now()); });
+
+  /* A backup is the saved settings as one line of text. It holds the keys, so it is only ever copied
+     to the clipboard for the owner to keep, never sent anywhere. */
+  $("backup").addEventListener("click", function () {
+    var text = "copilot1:" + window.btoa(unescape(encodeURIComponent(JSON.stringify(settings))));
+    var done = function (ok) { $("backup-note").textContent = ok ? "Copied. Paste it into Notes or Passwords and keep it private. It contains your keys." : "Copying was blocked. Try again."; };
+    try { navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); }); } catch (e) { done(false); }
+  });
+  $("restore").addEventListener("click", function () {
+    var raw = $("set-backup").value.trim(), got = null;
+    try { got = JSON.parse(decodeURIComponent(escape(window.atob(raw.replace(/^copilot1:/, ""))))); } catch (e) { got = null; }
+    if (!got || typeof got !== "object" || Array.isArray(got)) { $("backup-note").textContent = "That is not a Copilot backup."; return; }
+    var clean = {};
+    Object.keys(DEFAULTS).forEach(function (k) { if (typeof got[k] === typeof DEFAULTS[k]) { clean[k] = got[k]; } });
+    settings = Object.assign({}, DEFAULTS, clean);
+    store.set("copilot.settings", settings);
+    window.location.reload();
+  });
 
   $("wipe").addEventListener("click", function () {
     store.del("copilot.settings");
@@ -2946,7 +2975,7 @@
     wake.wanted = true;
     holdScreen();
     unlockAudio();
-    if (useEar()) { earContext(); }
+    if (useRecorder()) { earContext(); }
     calStart();
     if (!settings.key || !settings.converse) { memLoad(); }
     startLocation();
