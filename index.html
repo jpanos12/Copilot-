@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval' https://*.googleapis.com https://*.gstatic.com *.google.com https://*.ggpht.com *.googleusercontent.com blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' https://*.googleapis.com https://*.gstatic.com *.google.com *.googleusercontent.com data: blob:; font-src 'self' https://fonts.gstatic.com; media-src 'self' blob: data:; worker-src blob:; frame-src *.google.com; manifest-src 'self'; connect-src 'self' https://script.googleusercontent.com https://api.anthropic.com https://api.weather.gov https://*.googleapis.com *.google.com https://*.gstatic.com data: blob:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval' https://*.googleapis.com https://*.gstatic.com *.google.com https://*.ggpht.com *.googleusercontent.com blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' https://*.googleapis.com https://*.gstatic.com *.google.com *.googleusercontent.com data: blob:; font-src 'self' https://fonts.gstatic.com; media-src 'self' blob: data:; worker-src blob:; frame-src *.google.com; manifest-src 'self'; connect-src 'self' https://script.googleusercontent.com https://api.anthropic.com https://api.weather.gov https://data.cityofchicago.org https://*.googleapis.com *.google.com https://*.gstatic.com data: blob:; base-uri 'none'; form-action 'none'">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Copilot">
@@ -12,10 +12,10 @@
 <meta name="robots" content="noindex">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="app.css?v=5.1">
+<link rel="stylesheet" href="app.css?v=5.2">
 <title>Copilot</title>
 </head>
-<body data-version="5.1">
+<body data-version="5.2">
 
 <!-- Start screen: one tap unlocks voice, location and the wake lock -->
 <div class="start" id="start">
@@ -209,6 +209,14 @@
         <button type="button" data-mode="night">Night</button>
       </div>
       <button class="pill-btn" type="button" id="open-settings">Settings and keys</button>
+      <h3>Set-up</h3>
+      <div class="lab">
+        <button class="pill-btn" type="button" id="lab-split">Test split screen</button>
+        <button class="pill-btn" type="button" id="lab-full">Back to full screen</button>
+        <button class="pill-btn" type="button" id="lab-key">Show relay key</button>
+      </div>
+      <input class="lab-key" id="lab-keyval" type="text" readonly hidden aria-label="Relay key">
+      <p class="fine" id="lab-note"></p>
       <h3>Things you can say</h3>
       <ul class="say">
         <li>Take me home.</li>
@@ -224,6 +232,12 @@
         <li>Call note: we agreed on Friday.</li>
         <li>Remind me to grab the package when I get home.</li>
         <li>Passenger mode on.</li>
+        <li>I just filled up. How much range do I have?</li>
+        <li>I parked on level three. Where did I park?</li>
+        <li>Put my stops in the best order.</li>
+        <li>Send my ETA to Sam.</li>
+        <li>Save a routine called heading home.</li>
+        <li>Open Messages next to you. Close the split.</li>
       </ul>
     </section>
   </div>
@@ -403,6 +417,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=5.1"></script>
+<script src="app.js?v=5.2"></script>
 </body>
 </html>

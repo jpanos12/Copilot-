@@ -82,6 +82,19 @@ function handle_(req) {
   var pass = p.getProperty("PASSCODE");
   var given = String(req.pass || "");
 
+  /* Texts and finished calls, sent in by a Shortcut on the phone or a relay on the Mac.
+     They hold their own key, which can only add to the feed and read nothing. */
+  if (req.action === "push") {
+    var rk = p.getProperty("RELAY_KEY");
+    if (!rk || String(req.key || "") !== rk) { return { ok: false, error: "Wrong relay key." }; }
+    var kindIn = req.kind === "call" ? "call" : "text";
+    var feed = JSON.parse(p.getProperty("FEED") || "[]");
+    feed.push({ id: Date.now() + ":" + Math.floor(Math.random() * 1000), at: Date.now(), kind: kindIn,
+      from: String(req.from || "").slice(0, 60), text: String(req.text || "").slice(0, 300) });
+    p.setProperty("FEED", JSON.stringify(feed.slice(-20)));
+    return { ok: true };
+  }
+
   if (req.action === "pair") {
     if (!pass) {
       if (given.length < 32) { return { ok: false, error: "The pairing code is too short." }; }
@@ -151,6 +164,26 @@ function handle_(req) {
       }
     }
     return { ok: false, error: "Nothing open under that name." };
+  }
+  if (req.action === "relay_key") {
+    var key2 = p.getProperty("RELAY_KEY");
+    if (!key2 || req.fresh) { key2 = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, "").slice(0, 40); p.setProperty("RELAY_KEY", key2); }
+    return { ok: true, key: key2 };
+  }
+  if (req.action === "feed") {
+    var since = Number(req.since) || 0;
+    return { ok: true, items: JSON.parse(p.getProperty("FEED") || "[]").filter(function (f) { return f.at > since; }) };
+  }
+  if (req.action === "send_note") {
+    /* Only to an address that is already written in the People tab. */
+    var addr = String(req.to || "").trim().toLowerCase(), note = String(req.text || "").trim();
+    if (!/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(addr)) { return { ok: false, error: "That is not an email address." }; }
+    if (!note) { return { ok: false, error: "There is nothing to send." }; }
+    var ppl = memoryBook_().getSheetByName(MEMORY_TABS.people[0]), lastP = ppl.getLastRow();
+    var known = lastP > 1 && ppl.getRange(2, 1, lastP - 1, 3).getDisplayValues().some(function (r) { return r.join(" ").toLowerCase().indexOf(addr) !== -1; });
+    if (!known) { return { ok: false, error: "That address is not in the People tab." }; }
+    GmailApp.sendEmail(addr, String(req.subject || "A note from the road").slice(0, 120), note.slice(0, 1000));
+    return { ok: true };
   }
   if (req.action === "rsvp") {
     var found = findEvent_(String(req.id || ""));
@@ -360,7 +393,7 @@ function findEvent_(key) {
 
 /* ---------- The log: one hidden tab for everything Copilot captures ---------- */
 
-var LOG_TYPES = ["note", "call", "task", "reminder", "trip", "parking", "talk"];
+var LOG_TYPES = ["note", "call", "task", "reminder", "trip", "parking", "talk", "routine"];
 
 function stamp_(d) { return Utilities.formatDate(d, Session.getScriptTimeZone(), "yyyy-MM-dd HH:mm"); }
 
