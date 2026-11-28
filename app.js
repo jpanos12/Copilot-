@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "2.1";
+  var VERSION = "2.2";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -172,10 +172,74 @@
 
   /* opts (all optional): gkey, gvoice, voice, rate override the saved settings for a preview;
      onCloudError is told why a cloud voice failed. */
+  /* What the voice reads is spelled out: "N Schiller St" on screen is "North Schiller Street" aloud. */
+  var SAY_DIRS = { N: "North", S: "South", E: "East", W: "West", NE: "Northeast", NW: "Northwest", SE: "Southeast", SW: "Southwest" };
+  var SAY_ROADS = {
+    St: "Street", Ave: "Avenue", Blvd: "Boulevard", Dr: "Drive", Rd: "Road", Ln: "Lane", Ct: "Court", Pl: "Place",
+    Pkwy: "Parkway", Hwy: "Highway", Expy: "Expressway", Fwy: "Freeway", Ter: "Terrace", Cir: "Circle", Sq: "Square",
+    Trl: "Trail", Rte: "Route", Tpke: "Turnpike", Plz: "Plaza", Xing: "Crossing"
+  };
+  var SAY_ROAD_WORDS = /^(street|avenue|boulevard|drive|road|lane|court|place|parkway|highway|expressway|freeway|terrace|circle|square|trail|route|turnpike|plaza|crossing|way)$/i;
+  var SAY_LEADS = /^(onto|on|toward|towards|at|to|via|along|and|of|near|from|take|follow)$/i;
+
+  function forSpeech(text) {
+    text = String(text)
+      .replace(/\b(St|Ave|Blvd|Dr|Rd|Ln|Ct|Pl|Pkwy|Hwy|Expy|Fwy)\/(?=[A-Z])/g, "$1 and ")
+      .replace(/(\d)\s?hr\b/g, function (m, d, at, all) { return d + (/(^|[^\d.])1$/.test(all.slice(0, at + 1)) ? " hour" : " hours"); })
+      .replace(/(\d)\s?min\b/g, function (m, d, at, all) { return d + (/(^|[^\d.])1$/.test(all.slice(0, at + 1)) ? " minute" : " minutes"); })
+      .replace(/(\d)\s?mi\b/g, function (m, d, at, all) { return d + (/(^|[^\d.])1$/.test(all.slice(0, at + 1)) ? " mile" : " miles"); })
+      .replace(/(\d)\s?ft\b/g, "$1 feet");
+
+    var parts = text.split(/(\s+)/);
+    var words = [];
+    for (var i = 0; i < parts.length; i += 2) {
+      var m = /^([("'“‘]*)(.*?)([.,;:!?)"'”’]*)$/.exec(parts[i]) || [parts[i], "", parts[i], ""];
+      words.push({ at: i, lead: m[1], w: m[2], tail: m[3] });
+    }
+    var isDir = function (x) { return !!x && Object.prototype.hasOwnProperty.call(SAY_DIRS, x.w); };
+    var isRoadAbbr = function (x) { return !!x && Object.prototype.hasOwnProperty.call(SAY_ROADS, x.w); };
+    var isRoad = function (x) { return !!x && (isRoadAbbr(x) || SAY_ROAD_WORDS.test(x.w)); };
+    var capital = function (x) { return !!x && /^[A-Z]/.test(x.w); };
+    /* A street name just before this word: "Schiller", "35th", "North". */
+    var nameBefore = function (p) {
+      return !!p && !p.tail && !isDir(p) && !p.wasDir && (/^[A-Z][A-Za-z'’-]*$/.test(p.w) || /^\d+(st|nd|rd|th)$/i.test(p.w));
+    };
+    var dropDot = function (x) { if (x.tail.charAt(0) === ".") { x.tail = x.tail.slice(1); } };
+
+    for (var k = 0; k < words.length; k++) {
+      var x = words[k], p = words[k - 1], n = words[k + 1];
+      if (!x.w) { continue; }
+      var said = null;
+      if (isDir(x)) {
+        var roadAhead = false;
+        for (var j = k + 1; j <= k + 4 && j < words.length; j++) { if (isRoad(words[j])) { roadAhead = true; break; } if (/[.!?;]/.test(words[j].tail)) { break; } }
+        var before = n && !isDir(n) && (capital(n) || /^\d/.test(n.w)) && !/[,;:!?]/.test(x.tail) &&
+          (roadAhead || (p && (/^\d+$/.test(p.w) || SAY_LEADS.test(p.w))) || !p);
+        var after = p && !p.tail && (isRoad(p) || /^(I|US|[A-Z]{2})-?\d+[A-Z]?$/.test(p.w));
+        if (before || after) { said = SAY_DIRS[x.w]; x.wasDir = true; if (before) { dropDot(x); } }
+      } else if (x.w === "St" || x.w === "Dr") {
+        var leadsName = capital(n) && !isDir(n) && !isRoadAbbr(n) && !/[,;:!?]/.test(x.tail);
+        if (leadsName && !nameBefore(p)) { said = x.w === "St" ? "Saint" : "Doctor"; dropDot(x); }
+        else if (nameBefore(p)) { said = SAY_ROADS[x.w]; }
+      } else if (x.w === "Mt" || x.w === "Ft") {
+        if (capital(n) && !/[,;:!?]/.test(x.tail)) { said = x.w === "Mt" ? "Mount" : "Fort"; dropDot(x); }
+      } else if (isRoadAbbr(x) && nameBefore(p)) {
+        said = SAY_ROADS[x.w];
+      }
+      if (said !== null) {
+        if (x.tail === "." && n && /^[a-z]/.test(n.w)) { x.tail = ""; }
+        x.w = said;
+        parts[x.at] = x.lead + said + x.tail;
+      }
+    }
+    return parts.join("");
+  }
+
   function speak(text, done, opts) {
     done = done || function () {};
     opts = opts || {};
     if (!text) { done(); return; }
+    text = forSpeech(text);
     var gen = ++speakGen;
     var finished = false;
     var finish = function () {
