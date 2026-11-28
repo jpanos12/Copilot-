@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Copilot">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0b0f14">
+<meta name="robots" content="noindex">
+<title>Copilot readiness check</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #141b24;
+    --line: #243140;
+    --text: #e8eef5;
+    --dim: #93a3b5;
+    --pass: #3ddc97;
+    --fail: #ff6b6b;
+    --wait: #f5c451;
+    --accent: #5bb0ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); }
+  body {
+    font: 17px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Arial, sans-serif;
+    padding: 20px;
+    padding-top: calc(20px + env(safe-area-inset-top));
+    padding-bottom: calc(40px + env(safe-area-inset-bottom));
+    -webkit-text-size-adjust: 100%;
+  }
+  header { max-width: 1100px; margin: 0 auto 18px; }
+  h1 { font-size: 28px; margin: 0 0 6px; letter-spacing: -0.01em; }
+  header p { margin: 0; color: var(--dim); }
+  .score {
+    display: flex; gap: 14px; align-items: center; flex-wrap: wrap;
+    margin-top: 14px; padding: 14px 16px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 14px;
+  }
+  .score b { font-size: 22px; }
+  .grid {
+    max-width: 1100px; margin: 0 auto; display: grid; gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 14px; padding: 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .card h2 { font-size: 19px; margin: 0; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .card p { margin: 0; color: var(--dim); font-size: 15px; }
+  .pill {
+    font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+    padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--dim); white-space: nowrap;
+  }
+  .pill.pass { color: #04210f; background: var(--pass); border-color: var(--pass); }
+  .pill.fail { color: #2a0606; background: var(--fail); border-color: var(--fail); }
+  .pill.wait { color: #2b1f00; background: var(--wait); border-color: var(--wait); }
+  .out {
+    font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+    background: #0d131a; border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px 12px; color: var(--text); min-height: 44px; white-space: pre-wrap; word-break: break-word;
+  }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  button, a.btn {
+    font: inherit; font-weight: 600; color: #061320; background: var(--accent);
+    border: 0; border-radius: 12px; padding: 13px 18px; min-height: 48px;
+    cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; justify-content: center;
+  }
+  button.ghost, a.btn.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+  button:disabled { opacity: 0.45; }
+  textarea {
+    width: 100%; min-height: 220px; background: #0d131a; color: var(--text);
+    border: 1px solid var(--line); border-radius: 10px; padding: 12px;
+    font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .wide { grid-column: 1 / -1; }
+  .note { font-size: 13px; color: var(--dim); }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Copilot readiness check</h1>
+  <p>Runs on this iPad only. Checks what the dashboard design depends on before anything gets built on top of it.</p>
+  <div class="score">
+    <b id="scoreline">0 passed, 0 failed</b>
+    <span class="note">Work top to bottom. Tap each button once. Takes about a minute, plus two minutes for the side-by-side test.</span>
+  </div>
+</header>
+
+<main class="grid">
+
+  <section class="card" id="c-env">
+    <h2>1. This device <span class="pill" id="p-env">checking</span></h2>
+    <p>How the page is running and whether it is installed to the Home Screen.</p>
+    <div class="out" id="o-env"></div>
+  </section>
+
+  <section class="card" id="c-geo">
+    <h2>2. Location tracking <span class="pill" id="p-geo">not run</span></h2>
+    <p>Continuous GPS. Tap Start, then choose Allow when the iPad asks. Passes after three fixes within 100 meters.</p>
+    <div class="row"><button id="b-geo">Start tracking</button></div>
+    <div class="out" id="o-geo">Not started.</div>
+  </section>
+
+  <section class="card" id="c-wake">
+    <h2>3. Keep screen awake <span class="pill" id="p-wake">not run</span></h2>
+    <p>Stops the iPad from dimming and locking while the dashboard is open.</p>
+    <div class="row"><button id="b-wake">Keep awake</button></div>
+    <div class="out" id="o-wake">Not started.</div>
+  </section>
+
+  <section class="card" id="c-say">
+    <h2>4. Voice out <span class="pill" id="p-say">not run</span></h2>
+    <p>Speaks one sentence. If the iPad is paired to the car, it should come through the car speakers.</p>
+    <div class="row">
+      <button id="b-say">Speak</button>
+      <button class="ghost" id="b-say-yes" disabled>I heard it</button>
+      <button class="ghost" id="b-say-no" disabled>No sound</button>
+    </div>
+    <div class="out" id="o-say">Not started.</div>
+  </section>
+
+  <section class="card" id="c-later">
+    <h2>5. Unprompted alert <span class="pill" id="p-later">not run</span></h2>
+    <p>Tap once, then hands off. The page speaks by itself 20 seconds later. This is how alerts fire while driving.</p>
+    <div class="row">
+      <button id="b-later">Arm 20 second alert</button>
+      <button class="ghost" id="b-later-yes" disabled>I heard it</button>
+      <button class="ghost" id="b-later-no" disabled>No sound</button>
+    </div>
+    <div class="out" id="o-later">Not started.</div>
+  </section>
+
+  <section class="card" id="c-hear">
+    <h2>6. Voice in <span class="pill" id="p-hear">not run</span></h2>
+    <p>Whether the page itself can listen. Tap, allow the microphone, and say a short sentence.</p>
+    <div class="row"><button id="b-hear">Listen</button></div>
+    <div class="out" id="o-hear">Not started.</div>
+  </section>
+
+  <section class="card" id="c-wx">
+    <h2>7. Weather data <span class="pill" id="p-wx">not run</span></h2>
+    <p>Pulls the forecast and active alerts for your position from the National Weather Service. Run after location passes.</p>
+    <div class="row"><button id="b-wx">Fetch weather</button></div>
+    <div class="out" id="o-wx">Not started.</div>
+  </section>
+
+  <section class="card" id="c-ai">
+    <h2>8. Claude connection <span class="pill" id="p-ai">not run</span></h2>
+    <p>Confirms this browser can reach Claude directly. No key is sent. A refusal from the server counts as a pass, because it proves the line is open.</p>
+    <div class="row"><button id="b-ai">Test connection</button></div>
+    <div class="out" id="o-ai">Not started.</div>
+  </section>
+
+  <section class="card" id="c-maps">
+    <h2>9. Maps handoff <span class="pill" id="p-maps">not run</span></h2>
+    <p>Each button should open the Maps app with gas stations near you. Come back here and say which worked.</p>
+    <div class="row">
+      <a class="btn" id="a-apple" href="https://maps.apple.com/?q=gas+station" target="_blank" rel="noopener">Open Apple Maps</a>
+      <a class="btn" id="a-google" href="https://www.google.com/maps/search/?api=1&query=gas+station" target="_blank" rel="noopener">Open Google Maps</a>
+    </div>
+    <div class="row">
+      <button class="ghost" data-maps="apple">Apple worked</button>
+      <button class="ghost" data-maps="google">Google worked</button>
+      <button class="ghost" data-maps="both">Both worked</button>
+      <button class="ghost" data-maps="neither">Neither</button>
+    </div>
+    <div class="out" id="o-maps">Not answered.</div>
+  </section>
+
+  <section class="card" id="c-store">
+    <h2>10. Saved settings <span class="pill" id="p-store">checking</span></h2>
+    <p>Whether the page remembers things between visits. The dashboard needs this to hold your sign-in and API key on the device.</p>
+    <div class="out" id="o-store"></div>
+  </section>
+
+  <section class="card" id="c-ble">
+    <h2>11. Bluetooth from the page <span class="pill" id="p-ble">checking</span></h2>
+    <p>Information only. Expected to be unavailable in Safari, which is why the car adapter is a Wi-Fi model.</p>
+    <div class="out" id="o-ble"></div>
+  </section>
+
+  <section class="card" id="c-split">
+    <h2>12. Side-by-side with Maps <span class="pill" id="p-split">not run</span></h2>
+    <p>With location tracking running, put Maps next to this page for two minutes, then come back and tap Finish. Passes if tracking never stalled for more than 30 seconds.</p>
+    <div class="row">
+      <button id="b-split">Start 2 minute test</button>
+      <button class="ghost" id="b-split-end" disabled>Finish</button>
+    </div>
+    <div class="out" id="o-split">Not started.</div>
+  </section>
+
+  <section class="card wide" id="c-report">
+    <h2>Results to send back</h2>
+    <p>No coordinates are included. Tap Copy, then paste it into the chat.</p>
+    <div class="row">
+      <button id="b-copy">Copy results</button>
+      <button class="ghost" id="b-refresh">Refresh results</button>
+    </div>
+    <textarea id="report" readonly></textarea>
+    <p class="note">This page sends your position only to weather.gov, and only when you tap Fetch weather. Nothing is stored off this iPad.</p>
+  </section>
+
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var results = {};
+  var $ = function (id) { return document.getElementById(id); };
+
+  function set(key, state, text) {
+    results[key] = { state: state, text: text };
+    var pill = $("p-" + key);
+    if (pill) {
+      pill.className = "pill " + (state === "pass" ? "pass" : state === "fail" ? "fail" : state === "wait" ? "wait" : "");
+      pill.textContent = state === "pass" ? "pass" : state === "fail" ? "fail" : state === "wait" ? "running" : state === "info" ? "info" : "not run";
+    }
+    var out = $("o-" + key);
+    if (out && typeof text === "string") { out.textContent = text; }
+    score();
+    report();
+  }
+
+  function score() {
+    var p = 0, f = 0;
+    Object.keys(results).forEach(function (k) {
+      if (results[k].state === "pass") { p++; }
+      if (results[k].state === "fail") { f++; }
+    });
+    $("scoreline").textContent = p + " passed, " + f + " failed";
+  }
+
+  function report() {
+    var order = ["env", "geo", "wake", "say", "later", "hear", "wx", "ai", "maps", "store", "ble", "split"];
+    var names = {
+      env: "Device", geo: "Location tracking", wake: "Keep awake", say: "Voice out",
+      later: "Unprompted alert", hear: "Voice in", wx: "Weather data", ai: "Claude connection",
+      maps: "Maps handoff", store: "Saved settings", ble: "Bluetooth from page", split: "Side-by-side with Maps"
+    };
+    var lines = ["COPILOT READINESS CHECK", new Date().toString(), ""];
+    order.forEach(function (k) {
+      var r = results[k];
+      var state = r ? r.state.toUpperCase() : "NOT RUN";
+      var text = r && r.text ? r.text.replace(/\s*\n\s*/g, " | ") : "";
+      lines.push(names[k] + ": " + state + (text ? " :: " + text : ""));
+    });
+    lines.push("");
+    lines.push("UA: " + navigator.userAgent);
+    $("report").value = lines.join("\n");
+  }
+
+  /* 1. Environment */
+  (function () {
+    var standalone = (window.navigator.standalone === true) ||
+      (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+    var lines = [
+      "Installed to Home Screen: " + (standalone ? "yes" : "no"),
+      "Secure page (https): " + (window.isSecureContext ? "yes" : "no"),
+      "Online: " + (navigator.onLine ? "yes" : "no"),
+      "Screen: " + window.screen.width + " x " + window.screen.height,
+      "Touch points: " + (navigator.maxTouchPoints || 0)
+    ];
+    set("env", window.isSecureContext ? "pass" : "fail", lines.join("\n"));
+  })();
+
+  /* 2. Location */
+  var geo = { id: null, fixes: 0, last: 0, maxGap: 0, acc: null, speed: null, lat: null, lon: null, good: 0, hiddenEvents: 0 };
+  function geoText() {
+    var since = geo.last ? Math.round((Date.now() - geo.last) / 1000) : null;
+    return [
+      "Fixes received: " + geo.fixes,
+      "Accuracy: " + (geo.acc === null ? "n/a" : Math.round(geo.acc) + " m"),
+      "Speed: " + (geo.speed === null ? "not reported (normal when parked)" : Math.round(geo.speed * 2.23694) + " mph"),
+      "Seconds since last fix: " + (since === null ? "n/a" : since),
+      "Longest gap between fixes: " + Math.round(geo.maxGap / 1000) + " s"
+    ].join("\n");
+  }
+  $("b-geo").addEventListener("click", function () {
+    if (!("geolocation" in navigator)) { set("geo", "fail", "This browser has no location support."); return; }
+    if (geo.id !== null) { return; }
+    set("geo", "wait", "Waiting for the first fix. Choose Allow if asked.");
+    geo.id = navigator.geolocation.watchPosition(function (pos) {
+      var now = Date.now();
+      if (geo.last) { geo.maxGap = Math.max(geo.maxGap, now - geo.last); }
+      geo.last = now;
+      geo.fixes++;
+      geo.acc = pos.coords.accuracy;
+      geo.speed = (typeof pos.coords.speed === "number" && pos.coords.speed >= 0) ? pos.coords.speed : null;
+      geo.lat = pos.coords.latitude;
+      geo.lon = pos.coords.longitude;
+      if (geo.acc <= 100) { geo.good++; }
+      set("geo", geo.good >= 3 ? "pass" : "wait", geoText());
+    }, function (err) {
+      var why = err.code === 1 ? "Permission was denied. Fix: Settings, Privacy, Location Services, Safari Websites, While Using." :
+                err.code === 2 ? "Position unavailable. Try outdoors or near a window." : "Timed out waiting for a fix.";
+      set("geo", "fail", why + "\n(" + err.message + ")");
+    }, { enableHighAccuracy: true, maximumAge: 0, timeout: 30000 });
+    $("b-geo").disabled = true;
+    $("b-geo").textContent = "Tracking";
+  });
+  setInterval(function () {
+    if (geo.id !== null && geo.fixes > 0 && results.geo && results.geo.state !== "fail") {
+      $("o-geo").textContent = geoText();
+    }
+  }, 1000);
+
+  /* 3. Wake lock */
+  var wake = { sentinel: null, wanted: false, reacquired: 0 };
+  function askWake(first) {
+    if (!("wakeLock" in navigator)) { set("wake", "fail", "Wake lock is not available in this browser."); return; }
+    navigator.wakeLock.request("screen").then(function (s) {
+      wake.sentinel = s;
+      if (!first) { wake.reacquired++; }
+      set("wake", "pass", "Screen will stay on while this page is visible.\nRe-acquired after returning: " + wake.reacquired + " time(s)");
+      s.addEventListener("release", function () { wake.sentinel = null; });
+    }).catch(function (e) {
+      set("wake", "fail", "Refused: " + e.name + ". " + e.message);
+    });
+  }
+  $("b-wake").addEventListener("click", function () { wake.wanted = true; askWake(true); });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "hidden") { geo.hiddenEvents++; }
+    if (document.visibilityState === "visible" && wake.wanted && !wake.sentinel) { askWake(false); }
+  });
+
+  /* 4 and 5. Speech out */
+  function speak(text, onDone, onFail) {
+    if (!("speechSynthesis" in window)) { onFail("Speech output is not available in this browser."); return; }
+    try {
+      window.speechSynthesis.cancel();
+      var u = new SpeechSynthesisUtterance(text);
+      u.rate = 1; u.pitch = 1; u.volume = 1; u.lang = "en-US";
+      var finished = false;
+      u.onend = function () { finished = true; onDone(); };
+      u.onerror = function (e) { finished = true; onFail("Speech error: " + (e.error || "unknown")); };
+      window.speechSynthesis.speak(u);
+      setTimeout(function () { if (!finished) { onFail("No completion signal after 15 seconds."); } }, 15000);
+    } catch (e) { onFail("Speech threw: " + e.message); }
+  }
+  function confirmButtons(key, yes, no, engineNote) {
+    $(yes).disabled = false; $(no).disabled = false;
+    $(yes).onclick = function () { set(key, "pass", engineNote + "\nYou confirmed you heard it."); };
+    $(no).onclick = function () { set(key, "fail", engineNote + "\nYou reported no sound. Check the mute state, volume, and car audio source."); };
+  }
+  $("b-say").addEventListener("click", function () {
+    set("say", "wait", "Speaking now.");
+    speak("Copilot voice check. If you can hear this, voice output works.", function () {
+      set("say", "wait", "The browser reports it finished speaking. Did you hear it?");
+      confirmButtons("say", "b-say-yes", "b-say-no", "Browser finished speaking.");
+    }, function (why) {
+      set("say", "fail", why);
+      confirmButtons("say", "b-say-yes", "b-say-no", why);
+    });
+  });
+  $("b-later").addEventListener("click", function () {
+    var left = 20;
+    $("b-later").disabled = true;
+    set("later", "wait", "Hands off. Speaking in " + left + " seconds.");
+    var t = setInterval(function () {
+      left--;
+      if (left > 0) { $("o-later").textContent = "Hands off. Speaking in " + left + " seconds."; return; }
+      clearInterval(t);
+      speak("This is an unprompted alert. Nobody touched the screen.", function () {
+        set("later", "wait", "The browser reports it spoke without a tap. Did you hear it?");
+        confirmButtons("later", "b-later-yes", "b-later-no", "Browser spoke 20 seconds after the last tap.");
+        $("b-later").disabled = false;
+      }, function (why) {
+        set("later", "fail", why);
+        confirmButtons("later", "b-later-yes", "b-later-no", why);
+        $("b-later").disabled = false;
+      });
+    }, 1000);
+  });
+
+  /* 6. Speech in */
+  $("b-hear").addEventListener("click", function () {
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { set("hear", "fail", "This browser does not let a page listen. Voice in stays with the Claude app."); return; }
+    var rec;
+    try { rec = new SR(); } catch (e) { set("hear", "fail", "Could not start: " + e.message); return; }
+    rec.lang = "en-US"; rec.interimResults = true; rec.continuous = false;
+    var heard = "";
+    set("hear", "wait", "Listening. Say a short sentence.");
+    rec.onresult = function (ev) {
+      heard = "";
+      for (var i = 0; i < ev.results.length; i++) { heard += ev.results[i][0].transcript; }
+      $("o-hear").textContent = "Heard: " + heard;
+    };
+    rec.onerror = function (ev) { set("hear", "fail", "Listening failed: " + ev.error); };
+    rec.onend = function () {
+      if (results.hear && results.hear.state === "fail") { return; }
+      if (heard.trim()) { set("hear", "pass", "Heard " + heard.trim().split(/\s+/).length + " word(s). The page can listen."); }
+      else { set("hear", "fail", "Listening ended with nothing heard."); }
+    };
+    try { rec.start(); } catch (e) { set("hear", "fail", "Could not start: " + e.message); }
+  });
+
+  /* 7. Weather */
+  $("b-wx").addEventListener("click", function () {
+    var usedFallback = (geo.lat === null);
+    var lat = usedFallback ? 41.88 : geo.lat;
+    var lon = usedFallback ? -87.63 : geo.lon;
+    var pt = lat.toFixed(4) + "," + lon.toFixed(4);
+    set("wx", "wait", "Asking weather.gov.");
+    var summary = [];
+    fetch("https://api.weather.gov/points/" + pt, { headers: { "Accept": "application/geo+json" } })
+      .then(function (r) { if (!r.ok) { throw new Error("points " + r.status); } return r.json(); })
+      .then(function (j) {
+        var p = j.properties || {};
+        var place = p.relativeLocation && p.relativeLocation.properties ? p.relativeLocation.properties.city + ", " + p.relativeLocation.properties.state : "unknown area";
+        summary.push("Area: " + place + (usedFallback ? " (default point, location not running)" : ""));
+        return fetch(p.forecast, { headers: { "Accept": "application/geo+json" } });
+      })
+      .then(function (r) { if (!r.ok) { throw new Error("forecast " + r.status); } return r.json(); })
+      .then(function (j) {
+        var first = j.properties && j.properties.periods && j.properties.periods[0];
+        if (first) { summary.push(first.name + ": " + first.temperature + " " + first.temperatureUnit + ", " + first.shortForecast); }
+        return fetch("https://api.weather.gov/alerts/active?point=" + pt, { headers: { "Accept": "application/geo+json" } });
+      })
+      .then(function (r) { if (!r.ok) { throw new Error("alerts " + r.status); } return r.json(); })
+      .then(function (j) {
+        var n = (j.features || []).length;
+        summary.push("Active alerts here: " + n);
+        set("wx", "pass", summary.join("\n"));
+      })
+      .catch(function (e) { set("wx", "fail", "Weather request failed: " + e.message + (summary.length ? "\n" + summary.join("\n") : "")); });
+  });
+
+  /* 8. Claude reachability, no key sent */
+  $("b-ai").addEventListener("click", function () {
+    set("ai", "wait", "Contacting api.anthropic.com.");
+    fetch("https://api.anthropic.com/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true"
+      },
+      body: JSON.stringify({ model: "claude-haiku-5-5", max_tokens: 1, messages: [{ role: "user", content: "ping" }] })
+    }).then(function (r) {
+      return r.text().then(function (t) {
+        var kind = "";
+        try { kind = JSON.parse(t).error.type; } catch (e) { kind = "unparsed"; }
+        set("ai", "pass", "Reached Claude from this browser.\nServer answered " + r.status + " (" + kind + "), as expected with no key.");
+      });
+    }).catch(function (e) {
+      set("ai", "fail", "Could not reach Claude from this browser: " + e.message);
+    });
+  });
+
+  /* 9. Maps */
+  Array.prototype.forEach.call(document.querySelectorAll("[data-maps]"), function (b) {
+    b.addEventListener("click", function () {
+      var v = b.getAttribute("data-maps");
+      var text = v === "both" ? "Apple Maps and Google Maps both opened." :
+                 v === "apple" ? "Only Apple Maps opened." :
+                 v === "google" ? "Only Google Maps opened." : "Neither opened the Maps app.";
+      set("maps", v === "neither" ? "fail" : "pass", text);
+    });
+  });
+
+  /* 10. Storage */
+  (function () {
+    try {
+      var k = "copilot.check.visits";
+      var n = parseInt(window.localStorage.getItem(k) || "0", 10) + 1;
+      window.localStorage.setItem(k, String(n));
+      var back = window.localStorage.getItem(k);
+      if (back !== String(n)) { throw new Error("read-back mismatch"); }
+      set("store", "pass", "Storage works.\nVisits remembered on this iPad: " + n + (n === 1 ? "\nClose and reopen the page later. This number should rise." : ""));
+    } catch (e) {
+      set("store", "fail", "Storage unavailable: " + e.message);
+    }
+  })();
+
+  /* 11. Bluetooth */
+  set("ble", "info", ("bluetooth" in navigator) ? "Available. The page could talk to a Bluetooth adapter directly." : "Not available, as expected.");
+
+  /* 12. Split view */
+  var split = { on: false, start: 0, gapAtStart: 0, fixesAtStart: 0, hiddenAtStart: 0, timer: null };
+  $("b-split").addEventListener("click", function () {
+    if (geo.id === null || geo.fixes === 0) { set("split", "fail", "Start location tracking first (test 2), wait for a fix, then run this."); return; }
+    split.on = true; split.start = Date.now();
+    split.fixesAtStart = geo.fixes; split.hiddenAtStart = geo.hiddenEvents;
+    geo.maxGap = 0;
+    $("b-split").disabled = true; $("b-split-end").disabled = false;
+    set("split", "wait", "Running. Put Maps beside this page now. Come back in two minutes and tap Finish.");
+    split.timer = setInterval(function () {
+      var s = Math.round((Date.now() - split.start) / 1000);
+      $("o-split").textContent = "Running for " + s + " s. Fixes so far: " + (geo.fixes - split.fixesAtStart) +
+        "\nLongest stall: " + Math.round(Math.max(geo.maxGap, geo.last ? Date.now() - geo.last : 0) / 1000) + " s";
+    }, 1000);
+  });
+  $("b-split-end").addEventListener("click", function () {
+    if (!split.on) { return; }
+    clearInterval(split.timer);
+    split.on = false;
+    var secs = Math.round((Date.now() - split.start) / 1000);
+    var stall = Math.round(Math.max(geo.maxGap, geo.last ? Date.now() - geo.last : 0) / 1000);
+    var fixes = geo.fixes - split.fixesAtStart;
+    var hidden = geo.hiddenEvents - split.hiddenAtStart;
+    var text = "Ran " + secs + " s. Fixes: " + fixes + ". Longest stall: " + stall + " s. Times the page was hidden: " + hidden + ".";
+    var ok = secs >= 100 && fixes >= 3 && stall <= 30;
+    if (secs < 100) { text += "\nToo short to judge. Run it for the full two minutes."; }
+    set("split", ok ? "pass" : "fail", text);
+    $("b-split").disabled = false; $("b-split-end").disabled = true;
+  });
+
+  /* Report */
+  $("b-refresh").addEventListener("click", report);
+  $("b-copy").addEventListener("click", function () {
+    report();
+    var ta = $("report");
+    var done = function () { $("b-copy").textContent = "Copied"; setTimeout(function () { $("b-copy").textContent = "Copy results"; }, 2000); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(ta.value).then(done).catch(function () { ta.focus(); ta.select(); });
+    } else { ta.focus(); ta.select(); }
+  });
+
+  report();
+})();
+</script>
+</body>
+</html>
