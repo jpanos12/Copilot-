@@ -2,7 +2,10 @@
  * Copilot calendar bridge.
  *
  * Runs inside your own Google account as an Apps Script web app.
- *   - Lets the Copilot dashboard read your upcoming calendar events. It only reads the calendar.
+ *   - Lets the Copilot dashboard read your upcoming calendar events, and add one when you ask it to.
+ *   - Keeps Copilot's memory in a private sheet in your Drive called "Copilot Memory". Add rows
+ *     yourself any time: places, people, notes and vehicle facts. Column A is the name, B the
+ *     detail (the address for a place), C any notes.
  *   - Every 5 minutes it checks events that have an address. If the car is parked, it works out the
  *     drive from where the car is and sends you a message when it is nearly time to leave and again
  *     when it is time. While the car is moving it stays quiet, because Copilot speaks instead.
@@ -36,7 +39,9 @@ function setup() {
   });
   ScriptApp.newTrigger("watch").timeBased().everyMinutes(5).create();
   if (!p.getProperty("NOTIFY_TO")) { p.setProperty("NOTIFY_TO", Session.getEffectiveUser().getEmail()); }
+  var book = memoryBook_();
   Logger.log("Ready. Calendar found: " + name);
+  Logger.log("Memory sheet: " + book.getUrl());
   Logger.log("Leave alerts go to: " + p.getProperty("NOTIFY_TO"));
   Logger.log("Messages left today: " + MailApp.getRemainingDailyQuota());
   Logger.log(p.getProperty("PASSCODE") ? "Paired with a Copilot." : "Not paired yet. Deploy as a Web app, then paste the URL into Copilot Settings.");
@@ -87,6 +92,41 @@ function handle_(req) {
   if (req.action === "events") {
     return { ok: true, events: listEvents_(new Date(req.from), new Date(req.to)) };
   }
+  if (req.action === "memory") {
+    var book = memoryBook_(), tabs = {};
+    Object.keys(MEMORY_TABS).forEach(function (key) {
+      var sh = book.getSheetByName(MEMORY_TABS[key][0]);
+      var last = sh ? sh.getLastRow() : 0;
+      tabs[key] = last > 1 ? sh.getRange(2, 1, Math.min(last - 1, MAX_MEMORY_ROWS), 3).getDisplayValues()
+        .filter(function (r) { return String(r[0]).trim() !== ""; }) : [];
+    });
+    return { ok: true, tabs: tabs, url: book.getUrl() };
+  }
+  if (req.action === "remember" || req.action === "forget") {
+    if (!MEMORY_TABS[req.tab]) { return { ok: false, error: "Unknown memory tab." }; }
+    var name = String(req.name || "").trim();
+    if (!name) { return { ok: false, error: "A name is needed." }; }
+    var sheet = memoryBook_().getSheetByName(MEMORY_TABS[req.tab][0]);
+    var rows = sheet.getLastRow() > 1 ? sheet.getRange(2, 1, sheet.getLastRow() - 1, 1).getDisplayValues() : [];
+    var at = -1;
+    rows.forEach(function (r, i) { if (String(r[0]).trim().toLowerCase() === name.toLowerCase()) { at = i + 2; } });
+    if (req.action === "forget") {
+      if (at === -1) { return { ok: false, error: "Nothing is saved under that name." }; }
+      sheet.deleteRow(at);
+      return { ok: true };
+    }
+    var values = [[safeCell_(name), safeCell_(req.detail), safeCell_(req.notes)]];
+    if (at === -1) { sheet.appendRow(values[0]); } else { sheet.getRange(at, 1, 1, 3).setValues(values); }
+    return { ok: true };
+  }
+  if (req.action === "add_event") {
+    var start = new Date(Number(req.start)), end = new Date(Number(req.end));
+    if (isNaN(start.getTime()) || isNaN(end.getTime()) || end <= start) { return { ok: false, error: "Bad event time." }; }
+    var title = String(req.title || "").trim();
+    if (!title) { return { ok: false, error: "A title is needed." }; }
+    var made = CalendarApp.getDefaultCalendar().createEvent(title, start, end, req.location ? { location: String(req.location) } : {});
+    return { ok: true, id: made.getId() };
+  }
   if (req.action === "ping") {
     return { ok: true, calendars: shownCalendars_().map(function (c) { return c.getName(); }), notify: p.getProperty("NOTIFY_TO") || "" };
   }
@@ -111,6 +151,50 @@ function handle_(req) {
     return { ok: true, notify: p.getProperty("NOTIFY_TO") || "" };
   }
   return { ok: false, error: "Unknown request." };
+}
+
+/* ---------- Memory sheet ---------- */
+
+var MAX_MEMORY_ROWS = 1000;
+var MEMORY_TABS = {
+  places: ["Places", ["Name", "Address", "Notes"]],
+  people: ["People", ["Name", "Who they are", "Notes"]],
+  notes: ["Notes", ["Topic", "Detail", "Notes"]],
+  vehicle: ["Vehicle", ["Fact", "Value", "Notes"]]
+};
+
+function memoryBook_() {
+  var p = props_(), book = null, id = p.getProperty("MEMORY_ID");
+  if (id) { try { book = SpreadsheetApp.openById(id); } catch (err) { book = null; } }
+  if (!book) {
+    book = SpreadsheetApp.create("Copilot Memory");
+    p.setProperty("MEMORY_ID", book.getId());
+  }
+  Object.keys(MEMORY_TABS).forEach(function (key) {
+    var def = MEMORY_TABS[key];
+    if (book.getSheetByName(def[0])) { return; }
+    var sh = book.insertSheet(def[0]);
+    sh.getRange(1, 1, 1, 3).setValues([def[1]]).setFontWeight("bold");
+    sh.setFrozenRows(1);
+    sh.setColumnWidths(1, 3, 280);
+    if (key === "vehicle") {
+      sh.getRange(2, 1, 4, 3).setValues([
+        ["Model", "2022 Toyota 4Runner", ""],
+        ["Fuel tank", "23 gallons", "Edit if yours differs"],
+        ["Fuel economy", "About 17 mpg combined, 16 city, 19 highway", "EPA figures. Edit to your real number"],
+        ["Fuel type", "Regular 87", ""]
+      ]);
+    }
+  });
+  var blank = book.getSheetByName("Sheet1");
+  if (blank && book.getSheets().length > 1) { book.deleteSheet(blank); }
+  return book;
+}
+
+/* Text only: nothing typed by voice is ever run as a formula. */
+function safeCell_(v) {
+  v = String(v == null ? "" : v).slice(0, 500);
+  return /^[=+\-@]/.test(v) ? "'" + v : v;
 }
 
 /* The calendars ticked in the left column of Google Calendar. */

@@ -12,10 +12,10 @@
 <meta name="robots" content="noindex">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="app.css?v=3.1">
+<link rel="stylesheet" href="app.css?v=4.0">
 <title>Copilot</title>
 </head>
-<body data-version="3.1">
+<body data-version="4.0">
 
 <!-- Start screen: one tap unlocks voice, location and the wake lock -->
 <div class="start" id="start">
@@ -298,6 +298,16 @@
     </label>
 
     <label class="check">
+      <input type="checkbox" id="set-converse">
+      <span>Conversation mode <em>Copilot greets you, and listens again by itself after it asks you something.</em></span>
+    </label>
+
+    <label class="check">
+      <input type="checkbox" id="set-web">
+      <span>Let Claude search the web <em>For live questions such as scores, hours and news. Anthropic bills about 1 cent a search to your API account, capped here at 200 a month. Needs web search switched on in the Anthropic Console.</em></span>
+    </label>
+
+    <label class="check">
       <input type="checkbox" id="set-autoopen">
       <span>Open Maps without a tap <em>Experimental. Turn off if Maps fails to open.</em></span>
     </label>
@@ -325,6 +335,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=3.1"></script>
+<script src="app.js?v=4.0"></script>
 </body>
 </html>

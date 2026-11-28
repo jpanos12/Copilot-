@@ -5,18 +5,19 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "3.1";
+  var VERSION = "4.0";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
   /* ------------------------------------------------------------------ */
 
   var DEFAULTS = {
-    key: "", model: "claude-haiku-5-5", name: "", maps: "apple",
+    key: "", model: "claude-sonnet-5-5", name: "", maps: "apple",
     voice: "", rate: "1", alerts: "important", autoopen: false,
     wake: false, wakeword: "jarvis",
     gkey: "", gvoice: "", persona: "standard",
-    calurl: "", calpass: "", calnotify: ""
+    calurl: "", calpass: "", calnotify: "",
+    converse: true, web: false, brain: 0
   };
   var store = {
     get: function (k, fallback) {
@@ -28,11 +29,22 @@
   };
   var settings = Object.assign({}, DEFAULTS, store.get("copilot.settings", {}));
   var seenAlerts = store.get("copilot.alerts.seen", []);
+  /* One-time move to the stronger model for conversation. A later choice in Settings is kept. */
+  if (settings.brain < 2) {
+    settings.model = "claude-sonnet-5-5";
+    settings.brain = 2;
+    store.set("copilot.settings", settings);
+  }
 
   /* Free-allowance guard. Google gives 1,000,000 voice characters and 10,000 map loads a month
      at no charge. Copilot stops short of both and falls back, so this iPad cannot run past them. */
   var VOICE_CAP = 900000, MAP_CAP = 9000;
-  var STT_CAP = 55 * 60;      /* seconds of transcription a month (Google gives 60 minutes free) */
+  /* Seconds of transcription a month. Google gives 60 minutes free. Until the Google trial ends, extra
+     minutes draw on the trial credit and cost nothing, so the cap is higher. On the day the trial is
+     due to end it drops back to the free level by itself, so a paid account is never billed for it. */
+  var TRIAL_ENDS = Date.UTC(2027, 1, 24);
+  var STT_CAP = (Date.now() < TRIAL_ENDS ? 600 : 55) * 60;
+  var WEB_CAP = 200;          /* web searches a month, when switched on (Anthropic bills each one) */
   var ROUTE_CAP = 4500;       /* route calculations a month (Google gives 5,000 free) */
   var PLACES_CAP = 900;       /* place searches a month (Google gives 1,000 free) */
   var FUEL_CAP = 900;         /* gas price searches a month (Google gives 1,000 free) */
@@ -1154,13 +1166,16 @@
   var PLACE_FIELDS_BASIC = "places.id,places.displayName,places.formattedAddress,places.location";
 
   /* The road still ahead, thinned out, as the encoded line Google's search takes. */
-  function routeAhead(maxMeters) {
-    var pts = [{ lat: pos.lat, lng: pos.lon }];
+  function routeAhead(maxMeters, fromMeters) {
+    var pts = fromMeters ? [] : [{ lat: pos.lat, lng: pos.lon }];
     var limit = maxMeters ? nav.along + maxMeters : Infinity;
+    var begin = nav.along + (fromMeters || 0);
     for (var i = Math.min(nav.seg + 1, nav.path.length - 1); i < nav.path.length; i++) {
+      if (nav.cum[i] < begin) { continue; }
       pts.push(nav.path[i]);
       if (nav.cum[i] > limit) { break; }
     }
+    if (pts.length < 2) { pts = nav.path.slice(-2); }
     if (pts.length > 300) {
       var keep = [], stride = pts.length / 300;
       for (var j = 0; j < 300; j++) { keep.push(pts[Math.floor(j * stride)]); }
@@ -1182,10 +1197,12 @@
     if ((usage()[kind] || 0) >= cap) { return Promise.reject(new Error("This month's free place searches are used up.")); }
     var along = nav.active && nav.path.length > 1;
     var within = Number(opts.withinMiles) > 0 ? Number(opts.withinMiles) * 1609.344 : 0;
+    var from = Number(opts.fromMiles) > 0 ? Number(opts.fromMiles) * 1609.344 : 0;
+    if (within && from >= within) { from = 0; }
     var body = { textQuery: query, pageSize: 12, languageCode: "en" };
     if (opts.openNow) { body.openNow = true; }
     if (along) {
-      body.searchAlongRouteParameters = { polyline: { encodedPolyline: routeAhead(within) } };
+      body.searchAlongRouteParameters = { polyline: { encodedPolyline: routeAhead(within, from) } };
     } else {
       body.locationBias = { circle: { center: { latitude: pos.lat, longitude: pos.lon }, radius: within ? Math.min(50000, within) : 10000 } };
       body.rankPreference = "DISTANCE";
@@ -1228,7 +1245,7 @@
         return item;
       }).filter(Boolean);
       if (along) {
-        var front = list.filter(function (p) { return p.ahead > -150 && (!within || p.ahead <= within); });
+        var front = list.filter(function (p) { return p.ahead > -150 && p.ahead >= from * 0.9 && (!within || p.ahead <= within); });
         if (front.length) { list = front; }
       }
       var far = function (p) { return along ? p.ahead : p.away; };
@@ -1495,6 +1512,12 @@
     }).catch(function () { /* the next report covers it */ });
   }
 
+  var calWaiters = [];
+  function calReady() {
+    if (!calOn() || cal.at) { return Promise.resolve(); }
+    return new Promise(function (resolve) { calWaiters.push(resolve); });
+  }
+
   function calRefresh(force) {
     if (!calOn() || cal.loading) { return; }
     var now = Date.now();
@@ -1514,6 +1537,7 @@
       }
     }).then(function () {
       cal.loading = false;
+      calWaiters.splice(0).forEach(function (w) { w(); });
       renderAgenda();
       calTick();
     });
@@ -1674,6 +1698,121 @@
   }
 
   /* ------------------------------------------------------------------ */
+  /* Memory: a private sheet in the driver's Google Drive                */
+  /* ------------------------------------------------------------------ */
+
+  var MEM_TABS = { place: "places", person: "people", note: "notes", vehicle: "vehicle" };
+  var mem = { places: [], people: [], notes: [], vehicle: [], at: 0, on: false };
+
+  function memLoad() {
+    if (!calOn()) { return Promise.resolve(); }
+    return calPost({ action: "memory" }).then(function (j) {
+      ["places", "people", "notes", "vehicle"].forEach(function (t) {
+        mem[t] = ((j.tabs && j.tabs[t]) || []).map(function (r) {
+          return { name: clip(r[0], 80), detail: clip(r[1], 240), notes: clip(r[2], 240) };
+        }).filter(function (r) { return r.name; });
+      });
+      mem.at = Date.now();
+      mem.on = true;
+    }).catch(function () { mem.on = false; });
+  }
+  function memLine(r) { return r.name + ": " + r.detail + (r.notes ? " (" + r.notes + ")" : ""); }
+  /* What Claude sees on every turn. Kept compact; recall searches the rest. */
+  function memContext() {
+    if (!mem.on) { return calOn() ? "not loaded" : "not connected"; }
+    return {
+      places: mem.places.slice(0, 120).map(memLine),
+      people: mem.people.slice(0, 40).map(memLine),
+      notes: mem.notes.slice(0, 60).map(memLine),
+      vehicle: mem.vehicle.slice(0, 20).map(memLine)
+    };
+  }
+  function memSearch(q) {
+    var words = String(q).toLowerCase().split(/\s+/).filter(Boolean), out = [];
+    ["places", "people", "notes", "vehicle"].forEach(function (t) {
+      mem[t].forEach(function (r) {
+        var text = memLine(r).toLowerCase();
+        if (words.every(function (w) { return text.indexOf(w) !== -1; })) { out.push("[" + t + "] " + memLine(r)); }
+      });
+    });
+    return out;
+  }
+  function memSave(kind, name, detail, notes) {
+    var tab = MEM_TABS[kind] || "notes";
+    return calPost({ action: "remember", tab: tab, name: clip(name, 80), detail: clip(detail, 400), notes: clip(notes, 400) }).then(function () {
+      var row = { name: clip(name, 80), detail: clip(detail, 240), notes: clip(notes, 240) };
+      var at = -1;
+      mem[tab].forEach(function (r, i) { if (r.name.toLowerCase() === row.name.toLowerCase()) { at = i; } });
+      if (at === -1) { mem[tab].push(row); } else { mem[tab][at] = row; }
+      mem.on = true;
+    });
+  }
+  function memForget(kind, name) {
+    var tab = MEM_TABS[kind] || "notes";
+    return calPost({ action: "forget", tab: tab, name: clip(name, 80) }).then(function () {
+      mem[tab] = mem[tab].filter(function (r) { return r.name.toLowerCase() !== String(name).toLowerCase(); });
+    });
+  }
+  /* A saved place whose name appears in a piece of text, such as a calendar title. */
+  function memPlaceFor(text) {
+    text = " " + String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, " ") + " ";
+    for (var i = 0; i < mem.places.length; i++) {
+      var n = mem.places[i].name.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      if (n.length >= 3 && text.indexOf(" " + n + " ") !== -1 && drivable(mem.places[i].detail)) { return mem.places[i]; }
+    }
+    return null;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Conversation: the opening line, and listening without a tap         */
+  /* ------------------------------------------------------------------ */
+
+  var offer = null;            /* a route Copilot just offered, so a plain "yes" makes sense to Claude */
+  var quietListen = false;     /* the next listen was opened by Copilot, so silence is not an error */
+
+  function whenQuiet(fn, tries) {
+    tries = tries || 0;
+    if ((speaking || talkState !== "idle" || pendingSay) && tries < 80) { window.setTimeout(function () { whenQuiet(fn, tries + 1); }, 300); return; }
+    fn();
+  }
+
+  function autoListen() {
+    if (!settings.converse || !settings.key || !started || document.visibilityState !== "visible") { return; }
+    window.setTimeout(function () {
+      if (speaking || talkState !== "idle") { return; }
+      quietListen = true;
+      listenOnce();
+    }, 350);
+  }
+
+  /* After the hello: assume the next calendar event is where we are going. With nothing coming up, ask. */
+  function openingLine() {
+    var now = Date.now(), pick = null;
+    upcoming().some(function (e) {
+      if (e.start - now > 90 * 60000 || now - e.start > 15 * 60000) { return false; }
+      var where = drivable(e.location) ? e.location : null;
+      if (!where) { var saved = memPlaceFor(e.title); if (saved) { where = saved.detail; } }
+      if (!where) { return false; }
+      pick = { id: e.id, title: e.title, where: where, start: e.start };
+      return true;
+    });
+    var line;
+    if (pick) {
+      offer = pick;
+      /* The offer covers this event, so the separate leave alerts stay quiet for it. */
+      var plan = cal.plans[pick.id] || (cal.plans[pick.id] = { next: 0, dur: null, there: false, heads: false, leave: false, busy: false, misses: 0 });
+      plan.heads = plan.leave = true;
+      line = "Your next stop looks like " + pick.title + " at " + fmtClock(pick.start) + ". Shall I take you there?";
+    } else {
+      line = settings.persona === "butler" ? "Where are we going today, sir?" : "What can I do for you today? Where are we going?";
+    }
+    whenQuiet(function () {
+      addMsg("ai", line);
+      speak(line, autoListen);
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
   /* Conversation log                                                    */
   /* ------------------------------------------------------------------ */
 
@@ -1706,7 +1845,8 @@
           query: { type: "string", description: "What to look for, for example 'gas station', 'Starbucks' or 'tacos'." },
           sort: { type: "string", enum: ["nearest", "cheapest_gas", "best_rated"], description: "Order of the results. Leave out for nearest first." },
           open_now: { type: "boolean", description: "True to list only places open right now." },
-          within_miles: { type: "number", description: "Only look this far ahead on the route, or this far around the driver." }
+          within_miles: { type: "number", description: "Only look this far ahead on the route, or this far around the driver." },
+          from_miles: { type: "number", description: "With a route running, skip this many miles first. Use with within_miles to search one stretch, such as miles 30 to 50." }
         },
         required: ["query"]
       }
@@ -1768,6 +1908,48 @@
       }
     },
     {
+      name: "remember",
+      description: "Save something to the driver's private memory sheet so it is known on every drive. Kinds: place (a named address such as home, the gym, a client), person, note (any fact or preference), vehicle (a fact about the truck). Saving under an existing name replaces it.",
+      input_schema: {
+        type: "object",
+        properties: {
+          kind: { type: "string", enum: ["place", "person", "note", "vehicle"] },
+          name: { type: "string", description: "Short name: 'Gym', 'Mom', 'Parking spot', 'Tank size'." },
+          detail: { type: "string", description: "The main fact: the full address for a place, the relation for a person, the fact itself for a note." },
+          notes: { type: "string", description: "Anything extra worth keeping, such as a gate code hint or hours." }
+        },
+        required: ["kind", "name", "detail"]
+      }
+    },
+    {
+      name: "recall",
+      description: "Search everything in the driver's memory sheet for a word or name. Use when the context does not already show what is needed.",
+      input_schema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] }
+    },
+    {
+      name: "forget",
+      description: "Delete one saved item from the memory sheet by kind and name. Only when the driver asks.",
+      input_schema: {
+        type: "object",
+        properties: { kind: { type: "string", enum: ["place", "person", "note", "vehicle"] }, name: { type: "string" } },
+        required: ["kind", "name"]
+      }
+    },
+    {
+      name: "add_event",
+      description: "Add an event to the driver's Google Calendar. Only after they have confirmed the title, day and time aloud.",
+      input_schema: {
+        type: "object",
+        properties: {
+          title: { type: "string" },
+          start: { type: "string", description: "Local start, as YYYY-MM-DDTHH:MM in 24-hour time." },
+          minutes: { type: "integer", description: "Length in minutes. Leave out for 60." },
+          location: { type: "string", description: "Address or place, if any." }
+        },
+        required: ["title", "start"]
+      }
+    },
+    {
       name: "drive_time",
       description: "Get the current drive time and distance with live traffic from where the driver is now to an address or named place, without starting a route. Use for 'how long to get to', 'when should I leave', and whether they will be on time.",
       input_schema: {
@@ -1794,7 +1976,8 @@
       forecast: weather.next.map(function (n) { return n.name + ": " + n.text; }),
       active_weather_alerts: weather.alerts.map(function (a) { return a.event + (a.headline ? " (" + clip(a.headline, 160) + ")" : ""); }),
       vehicle: "2022 Toyota 4Runner. No live vehicle data is connected yet, so fuel level, tire pressure and trouble codes are unknown.",
-      maps_app: settings.maps === "google" ? "Google Maps" : "Apple Maps",
+      memory: memContext(),
+      just_offered: offer ? "You just offered a route to " + offer.title + " at " + offer.where + ". If the driver agrees, call route_to with that address. If not, ask where they are going." : undefined,
       navigation: nav.active ? {
         destination: finalLabel(),
         stops_in_order: nav.stops.map(function (st, i) { return (i + 1) + ". " + stopLabel(st); }),
@@ -1814,14 +1997,17 @@
       })
     };
     return [
-      "You are Copilot, a voice assistant running on a dashboard mounted in a vehicle. The person talking to you is driving" + (settings.name ? " and goes by " + settings.name : "") + ".",
+      "You are Copilot, the voice assistant built into a dashboard mounted in a 2022 Toyota 4Runner. The person talking to you is driving" + (settings.name ? " and goes by " + settings.name : "") + ". You are a capable, thoughtful partner for the drive and for whatever they are thinking through, not a command menu.",
       "Your reply is read aloud by a speech synthesizer. Write plain spoken sentences only: no markdown, no lists, no symbols, no emoji, no URLs. Spell out anything a voice would stumble on.",
-      "Keep answers short, normally one to three sentences. Lead with the answer. If more detail would help, give the short version and offer the rest.",
+      "Match the length to the question. Commands and quick facts get one or two sentences, answer first. When the driver wants to think something through, hold a real conversation: reason it out, give your view, and ask a follow-up when it moves things forward. Stay under about six sentences a turn so they can cut in.",
+      "This is a spoken conversation. When you need something from the driver, end your reply with one clear question: the microphone opens by itself after a reply that ends in a question. Do not end with a question when you need nothing.",
+      "Work things out before asking. Use the tools, the calendar, the saved memory and the vehicle facts together. Example: 'I have half a tank and need gas in about 50 miles' means work out the range from the tank size and mileage in memory, then call find_places for gas with from_miles and within_miles set to the right stretch of the route, and offer the cheapest sensible one.",
       "Never ask the driver to read, type or look at the screen for long. When a place or route is requested, call the matching tool instead of describing how to get there.",
-      "The calendar in the context shows only the next few events. For anything else about the schedule, call get_calendar. For when to leave, call drive_time for the event's place and allow five minutes to park. To drive to an event, call route_to with its place.",
+      "Memory: the context holds what the driver has saved, such as places, people, notes and vehicle facts. Use saved places by name: 'the gym' or 'home' means the saved address. When the driver tells you something worth keeping, or says to remember it, call remember. Call recall to search everything saved.",
+      "The calendar in the context shows only the next few events. For anything else about the schedule, call get_calendar. For when to leave, call drive_time for the event's place and allow five minutes to park. To drive to an event, call route_to with its place, or with the saved place it refers to. Only call add_event after the driver has confirmed the title, day and time aloud.",
       "Places, stops and routes all run inside this dashboard. To find gas, food, coffee or any place, call find_places. To add one to the trip, call add_stop. To change the order, call move_stop. Never send the driver to another app.",
-      "Routes run inside this dashboard, which speaks each turn by itself. After starting one, confirm it in a single sentence with the time and arrival, and do not read out the turns. Never tell the driver to open another app for directions.",
-      "You cannot see email, calendar, messages or live vehicle data from this dashboard yet. If asked for those, say so in one sentence and offer what you can do.",
+      "Routes run inside this dashboard, which speaks each turn by itself. After starting one, confirm it in a single sentence with the time and arrival, and do not read out the turns.",
+      "You cannot see email, messages or live vehicle data from this dashboard yet. Fuel level is only what the driver tells you. If asked for something out of reach, say so in one sentence and offer what you can do.",
       "If the driver describes a warning light or a car problem, explain what it usually means, how urgent it is, and whether it is safe to keep driving. Say plainly when they should pull over.",
       settings.persona === "butler"
         ? "Manner: a composed English butler in the classic tradition. Formal, economical, unhurried, with an occasional dry aside. Address the driver as sir. Keep the wit light and never let it delay the answer. Do not imitate, quote or name any film character or actor."
@@ -1839,17 +2025,31 @@
         "anthropic-version": "2023-06-01",
         "anthropic-dangerous-direct-browser-access": "true"
       },
-      body: JSON.stringify({ model: settings.model, max_tokens: 500, system: systemPrompt(), tools: TOOLS, messages: messages })
+      body: JSON.stringify({ model: settings.model, max_tokens: 900, system: systemPrompt(), tools: toolList(), messages: messages })
     }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok) {
           var e = new Error((j.error && j.error.message) || ("Claude answered " + r.status));
           e.status = r.status;
+          /* Web search has to be switched on in the Anthropic Console. If it is not, carry on without it. */
+          if (r.status === 400 && webOn() && /web.?search/i.test(e.message)) {
+            webBroken = true;
+            addMsg("note", "Web search is not switched on in your Anthropic Console, so Copilot answered without it.");
+            return callClaude(messages);
+          }
           throw e;
         }
+        var used = j.usage && j.usage.server_tool_use && j.usage.server_tool_use.web_search_requests;
+        if (used) { addUsage("web", Number(used) || 0); }
         return j;
       });
     });
+  }
+
+  var webBroken = false;
+  function webOn() { return !!settings.web && !webBroken && (usage().web || 0) < WEB_CAP; }
+  function toolList() {
+    return webOn() ? TOOLS.concat([{ type: "web_search_20250305", name: "web_search", max_uses: 3 }]) : TOOLS;
   }
 
   /* Every tool resolves to a short line that goes back to Claude. */
@@ -1862,7 +2062,7 @@
         : "A button to open Maps with results for " + input.query + " is now on the dashboard. The driver needs to tap it once.");
     }
     if (name === "find_places" && input.query) {
-      return placeSearch(String(input.query), { sort: input.sort, openNow: !!input.open_now, withinMiles: input.within_miles }).then(function (list) {
+      return placeSearch(String(input.query), { sort: input.sort, openNow: !!input.open_now, withinMiles: input.within_miles, fromMiles: input.from_miles }).then(function (list) {
         if (!list.length) { hidePlaces(); return "Nothing was found for " + input.query + (nav.active ? " along the route ahead." : " nearby."); }
         showPlaces();
         return "Found " + (found.along ? "along the route ahead" : "near the driver") + ", also listed on screen:\n" +
@@ -1911,6 +2111,30 @@
           (fellBack ? "Maps opened with directions instead." : "A button to open it in Maps is on the dashboard instead.");
       });
     }
+    if (name === "remember" && input.name && input.detail) {
+      return memSave(String(input.kind || "note"), String(input.name), String(input.detail), String(input.notes || "")).then(function () {
+        return "Saved " + input.name + " to memory.";
+      }).catch(function (e) { return "It was not saved: " + clip(e && e.message, 160); });
+    }
+    if (name === "recall" && input.query) {
+      var hits = memSearch(String(input.query));
+      return Promise.resolve(hits.length ? "Saved items that match:\n" + hits.slice(0, 15).join("\n") : "Nothing saved matches " + input.query + ".");
+    }
+    if (name === "forget" && input.name) {
+      return memForget(String(input.kind || "note"), String(input.name)).then(function () {
+        return "Removed " + input.name + " from memory.";
+      }).catch(function (e) { return "It was not removed: " + clip(e && e.message, 160); });
+    }
+    if (name === "add_event" && input.title && input.start) {
+      var when = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(String(input.start));
+      if (!when) { return Promise.resolve("The start time was not understood. Use YYYY-MM-DDTHH:MM."); }
+      var startAt = new Date(Number(when[1]), Number(when[2]) - 1, Number(when[3]), Number(when[4]), Number(when[5])).getTime();
+      var mins = Math.max(5, Math.min(1440, parseInt(input.minutes, 10) || 60));
+      return calPost({ action: "add_event", title: clip(input.title, 200), start: startAt, end: startAt + mins * 60000, location: clip(input.location, 300) }).then(function () {
+        cal.at = 0; calRefresh(true);
+        return "Added " + input.title + " on " + fmtDay(startAt) + " at " + fmtClock(startAt) + ".";
+      }).catch(function (e) { return "The event was not added: " + clip(e && e.message, 160); });
+    }
     if (name === "get_calendar") {
       var from = new Date();
       from.setHours(0, 0, 0, 0);
@@ -1949,7 +2173,7 @@
     }
 
     setTalk("thinking");
-    var working = history.slice(-12).concat([{ role: "user", content: text }]);
+    var working = history.slice(-24).concat([{ role: "user", content: text }]);
     var rounds = 0;
 
     function step() {
@@ -1957,7 +2181,13 @@
         var blocks = res.content || [];
         var said = blocks.filter(function (b) { return b.type === "text"; }).map(function (b) { return b.text; }).join(" ").trim();
         var uses = blocks.filter(function (b) { return b.type === "tool_use"; });
-        if (res.stop_reason === "tool_use" && uses.length && rounds < 3) {
+        /* A web search still in progress: hand the turn back so Claude can finish it. */
+        if (res.stop_reason === "pause_turn" && rounds < 8) {
+          rounds++;
+          working.push({ role: "assistant", content: blocks });
+          return step();
+        }
+        if (res.stop_reason === "tool_use" && uses.length && rounds < 8) {
           rounds++;
           working.push({ role: "assistant", content: blocks });
           return Promise.all(uses.map(function (u) {
@@ -1978,10 +2208,12 @@
       said = said || "Done.";
       history.push({ role: "user", content: text });
       history.push({ role: "assistant", content: said });
-      history = history.slice(-12);
+      history = history.slice(-24);
+      offer = null;
       addMsg("ai", said);
       setTalk("speaking");
-      speak(said);
+      /* A reply that ends in a question gets the microphone back without a tap. */
+      speak(said, function () { if (/\?["')\s]*$/.test(said)) { autoListen(); } });
     }).catch(function (e) {
       chip("chip-ai", "bad");
       setTalk("idle");
@@ -2054,7 +2286,7 @@
         addMsg("note", "This month's free listening minutes are used up. Type your message until next month.");
         return;
       }
-      if (ear.on) { earBegin(false); return; }
+      if (ear.on) { earBegin(quietListen ? "auto" : "tap"); quietListen = false; return; }
       if (ear.starting) { earStop(); }
       pauseWake();
       setTalk("listening");
@@ -2120,7 +2352,9 @@
     var ctx = null, stream = null, node = null, source = null;
     var chunks = [], total = 0, done = false;
     var startedAt = 0, speechAt = 0, lastLoud = 0, floorSum = 0, floorN = 0;
-    var draft = addMsg("me", "Listening");
+    var quiet = quietListen;
+    quietListen = false;
+    var draft = addMsg("me", quiet ? "Listening, go ahead" : "Listening");
 
     function cleanup() {
       recorder.stop = null;
@@ -2139,7 +2373,7 @@
       if (reason === "silent" || !speechAt || !total) {
         setTalk("idle");
         resumeWake();
-        addMsg("note", "I did not hear anything. Tap Talk and try again.");
+        if (!quiet) { addMsg("note", "I did not hear anything. Tap Talk and try again."); }
         return;
       }
       setTalk("thinking");
@@ -2385,7 +2619,7 @@
           ear.idleSince && now - ear.idleSince > 700 && now > ear.cool) {
         ear.cool = now + 2500;
         ear.queue = [];
-        earBegin(true);
+        earBegin("wake");
         return;
       }
       earPump();
@@ -2404,19 +2638,19 @@
   }
 
   /* Starts recording a request on the open microphone, after the wake word or a tap on Talk. */
-  function earBegin(byVoice) {
+  function earBegin(mode) {
     if ((usage().stt || 0) >= STT_CAP) {
-      addMsg("note", "This month's free listening minutes are used up. Type your message until next month.");
+      if (mode === "tap") { addMsg("note", "This month's listening minutes are used up. Type your message until next month."); }
       return;
     }
     hush();
     setTalk("listening");
     ear.cap = {
-      voice: byVoice, chunks: byVoice ? ear.recent.slice(-3) : [],
+      voice: mode !== "tap", chunks: mode === "wake" ? ear.recent.slice(-3) : [],
       startedAt: Date.now(), speechAt: 0, lastLoud: 0,
-      draft: addMsg("me", byVoice ? "Listening, go ahead" : "Listening")
+      draft: addMsg("me", mode === "tap" ? "Listening" : "Listening, go ahead")
     };
-    if (byVoice) { earChime(); }
+    if (mode !== "tap") { earChime(); }
   }
 
   function earCapture(f, rms) {
@@ -2574,6 +2808,8 @@
     $("set-rate").value = settings.rate;
     $("set-alerts").value = settings.alerts;
     $("set-autoopen").checked = !!settings.autoopen;
+    $("set-converse").checked = !!settings.converse;
+    $("set-web").checked = !!settings.web;
     $("set-wake").checked = !!settings.wake;
     $("set-wakeword").value = settings.wakeword;
     /* On iPad the wake word is fixed: the on-device model knows "Hey Jarvis". */
@@ -2592,6 +2828,9 @@
     settings.rate = $("set-rate").value || "1";
     settings.alerts = $("set-alerts").value || "important";
     settings.autoopen = $("set-autoopen").checked;
+    settings.converse = $("set-converse").checked;
+    settings.web = $("set-web").checked;
+    webBroken = false;
     settings.wake = $("set-wake").checked;
     settings.wakeword = ($("set-wakeword").value.trim() || "jarvis").toLowerCase();
     settings.persona = $("set-persona").value || "standard";
@@ -2709,12 +2948,23 @@
     unlockAudio();
     if (useEar()) { earContext(); }
     calStart();
+    if (!settings.key || !settings.converse) { memLoad(); }
     startLocation();
     loadMap();
     /* The first spoken line must come from a tap. This one unlocks every later alert. */
     var hour = new Date().getHours();
     var greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
-    speak(settings.persona === "butler" ? greeting + ", sir. Copilot is at your service." : "Copilot is on.");
+    var hello = settings.persona === "butler" ? greeting + ", sir." : "Hello" + (settings.name ? " " + settings.name : "") + ".";
+    if (!settings.key || !settings.converse) {
+      speak(settings.persona === "butler" ? greeting + ", sir. Copilot is at your service." : hello + " Copilot is on.");
+    } else {
+      speak(hello);
+      /* Give the calendar and the memory sheet a moment to arrive, then say where we seem to be going. */
+      var opened = false;
+      var open = function () { if (!opened) { opened = true; openingLine(); } };
+      Promise.all([memLoad(), calReady()]).then(open, open);
+      window.setTimeout(open, 4000);
+    }
     renderCluster();
   });
 
