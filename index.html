@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; manifest-src 'self'; connect-src https://api.anthropic.com https://api.weather.gov; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval' https://*.googleapis.com https://*.gstatic.com *.google.com https://*.ggpht.com *.googleusercontent.com blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' https://*.googleapis.com https://*.gstatic.com *.google.com *.googleusercontent.com data: blob:; font-src https://fonts.gstatic.com; media-src 'self' blob: data:; worker-src blob:; frame-src *.google.com; manifest-src 'self'; connect-src 'self' https://api.anthropic.com https://api.weather.gov https://*.googleapis.com *.google.com https://*.gstatic.com data: blob:; base-uri 'none'; form-action 'none'">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Copilot">
@@ -48,6 +48,15 @@
 </header>
 
 <main class="deck">
+
+  <!-- Live map. Hidden until a Google key is saved in Settings. -->
+  <div class="map-wrap" id="map-wrap" hidden>
+    <div class="map" id="map"></div>
+    <svg class="puck" id="puck" viewBox="0 0 48 48" aria-hidden="true" hidden>
+      <circle cx="24" cy="24" r="22" class="puck-halo"/>
+      <path d="M24 9 L36 37 L24 30 L12 37 Z" class="puck-arrow"/>
+    </svg>
+  </div>
 
   <section class="cluster" aria-label="Speed and heading">
     <div class="speed">
@@ -170,6 +179,25 @@
       <input type="text" id="set-name" autocomplete="off" placeholder="Optional">
     </label>
 
+    <label class="field">Manner
+      <select id="set-persona">
+        <option value="standard">Plain and direct</option>
+        <option value="butler">English butler: formal, dry, unhurried</option>
+      </select>
+    </label>
+
+    <label class="field">Google key
+      <input type="password" id="set-gkey" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="AIza...">
+      <span class="fine">One key turns on the live map and the British voices. Stored on this iPad only.</span>
+    </label>
+
+    <label class="field">Copilot voice
+      <select id="set-gvoice">
+        <option value="">iPad voice (chosen below)</option>
+      </select>
+      <span class="fine" id="gvoice-note">Add a Google key to load the British voices.</span>
+    </label>
+
     <label class="field">Maps app
       <select id="set-maps">
         <option value="apple">Apple Maps</option>
@@ -177,8 +205,9 @@
       </select>
     </label>
 
-    <label class="field">Voice
+    <label class="field">iPad voice
       <select id="set-voice"></select>
+      <span class="fine">Used when no Copilot voice is picked, or when the connection drops.</span>
     </label>
 
     <label class="field">Speaking pace
@@ -212,7 +241,7 @@
     </label>
 
     <div class="sheet-actions sheet-actions-wrap">
-      <button class="plain-btn" type="button" id="test-voice">Test voice</button>
+      <button class="plain-btn" type="button" id="test-voice">Preview voice</button>
       <a class="plain-btn" href="check.html">Run device check</a>
       <button class="plain-btn danger" type="button" id="wipe">Erase saved data</button>
     </div>

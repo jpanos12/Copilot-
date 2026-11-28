@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "1.0";
+  var VERSION = "1.1";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -14,7 +14,8 @@
   var DEFAULTS = {
     key: "", model: "claude-haiku-5-5", name: "", maps: "apple",
     voice: "", rate: "1", alerts: "important", autoopen: false,
-    wake: false, wakeword: "jarvis"
+    wake: false, wakeword: "jarvis",
+    gkey: "", gvoice: "", persona: "standard"
   };
   var store = {
     get: function (k, fallback) {
@@ -65,11 +66,21 @@
   setInterval(tickClock, 5000);
 
   /* ------------------------------------------------------------------ */
-  /* Speaking                                                            */
+  /* Speaking: a Google cloud voice when one is picked, else the iPad's   */
   /* ------------------------------------------------------------------ */
 
   var voices = [];
   var speaking = false;
+  var speakGen = 0;
+  var player = null;     /* one audio element, unlocked by the Start tap */
+  var lastClip = "";
+
+  var GOOGLE_TTS = "https://texttospeech.googleapis.com/v1/";
+  /* Shown first in the picker. All are stock British voices, not copies of anyone. */
+  var CURATED = [
+    "en-GB-Chirp3-HD-Charon", "en-GB-Chirp3-HD-Iapetus", "en-GB-Chirp3-HD-Schedar",
+    "en-GB-Chirp3-HD-Sadaltager", "en-GB-Chirp3-HD-Algenib"
+  ];
 
   function loadVoices() {
     if (!("speechSynthesis" in window)) { return; }
@@ -93,10 +104,11 @@
     }
   }
 
-  function pickVoice() {
+  function pickVoice(wanted) {
     if (!voices.length) { return null; }
-    if (settings.voice) {
-      for (var i = 0; i < voices.length; i++) { if (voices[i].name === settings.voice) { return voices[i]; } }
+    var name = wanted !== undefined ? wanted : settings.voice;
+    if (name) {
+      for (var i = 0; i < voices.length; i++) { if (voices[i].name === name) { return voices[i]; } }
     }
     var prefer = ["Ava", "Evan", "Zoe", "Samantha", "Nathan", "Allison"];
     for (var p = 0; p < prefer.length; p++) {
@@ -108,17 +120,50 @@
     return voices[0];
   }
 
-  var speakGen = 0;
+  /* A tenth of a second of silence. Playing it inside the Start tap is what lets
+     later answers play with no tap. */
+  function silentClip() {
+    var n = 800, bytes = new Uint8Array(44 + n), v = new DataView(bytes.buffer);
+    var put = function (o, t) { for (var i = 0; i < t.length; i++) { bytes[o + i] = t.charCodeAt(i); } };
+    put(0, "RIFF"); v.setUint32(4, 36 + n, true); put(8, "WAVEfmt ");
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, 8000, true); v.setUint32(28, 8000, true);
+    v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+    put(36, "data"); v.setUint32(40, n, true);
+    for (var i = 44; i < 44 + n; i++) { bytes[i] = 128; }
+    var bin = "";
+    for (var j = 0; j < bytes.length; j++) { bin += String.fromCharCode(bytes[j]); }
+    return "data:audio/wav;base64," + window.btoa(bin);
+  }
 
-  function speak(text, done) {
+  function unlockAudio() {
+    if (player || typeof window.Audio !== "function") { return; }
+    try {
+      player = new window.Audio();
+      player.preload = "auto";
+      player.src = silentClip();
+      var p = player.play();
+      if (p && p.catch) { p.catch(function () { /* stays locked; the iPad voice is used instead */ }); }
+    } catch (e) { player = null; }
+  }
+
+  function stopSound() {
+    if ("speechSynthesis" in window) { window.speechSynthesis.cancel(); }
+    if (player) { try { player.pause(); } catch (e) { /* ignore */ } }
+  }
+
+  /* opts (all optional): gkey, gvoice, voice, rate override the saved settings for a preview;
+     onCloudError is told why a cloud voice failed. */
+  function speak(text, done, opts) {
     done = done || function () {};
-    if (!("speechSynthesis" in window) || !text) { done(); return; }
+    opts = opts || {};
+    if (!text) { done(); return; }
     var gen = ++speakGen;
     var finished = false;
     var finish = function () {
       if (finished) { return; }
       finished = true;
-      if (gen !== speakGen) { return; }   /* a newer utterance or a hush took over */
+      if (gen !== speakGen) { return; }   /* a newer line or a hush took over */
       speaking = false;
       $("quiet").hidden = true;
       if (talkState === "speaking") { setTalk("idle"); }
@@ -126,32 +171,124 @@
       done();
       flushPending();
     };
+    pauseWake();
+    stopSound();
+    speaking = true;
+    $("quiet").hidden = false;
+
+    var gkey = opts.gkey !== undefined ? opts.gkey : settings.gkey;
+    var gvoice = opts.gvoice !== undefined ? opts.gvoice : settings.gvoice;
+    if (gkey && gvoice && player) { cloudSay(text, gkey, gvoice, gen, finish, opts); }
+    else { systemSay(text, gen, finish, opts); }
+  }
+
+  function systemSay(text, gen, finish, opts) {
+    if (!("speechSynthesis" in window)) { finish(); return; }
     try {
-      pauseWake();
-      window.speechSynthesis.cancel();
       var u = new SpeechSynthesisUtterance(text);
-      var v = pickVoice();
+      var v = pickVoice(opts && opts.voice);
       if (v) { u.voice = v; u.lang = v.lang; } else { u.lang = "en-US"; }
-      u.rate = parseFloat(settings.rate) || 1;
+      u.rate = parseFloat((opts && opts.rate) || settings.rate) || 1;
       u.onend = finish;
       u.onerror = finish;
-      speaking = true;
-      $("quiet").hidden = false;
       window.speechSynthesis.speak(u);
       /* Safety net: some iPadOS builds never fire onend. */
       setTimeout(finish, Math.min(90000, 4000 + text.length * 90));
     } catch (e) { finish(); }
   }
 
+  function synthRequest(text, gkey, gvoice, rate) {
+    var lang = gvoice.split("-").slice(0, 2).join("-") || "en-GB";
+    var call = function (withRate) {
+      var cfg = { audioEncoding: "MP3" };
+      if (withRate && rate !== 1) { cfg.speakingRate = rate; }
+      return fetch(GOOGLE_TTS + "text:synthesize?key=" + encodeURIComponent(gkey), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ input: { text: text }, voice: { languageCode: lang, name: gvoice }, audioConfig: cfg })
+      }).then(function (r) {
+        return r.json().catch(function () { return {}; }).then(function (j) {
+          if (!r.ok || !j.audioContent) {
+            var e = new Error((j.error && j.error.message) || ("voice service answered " + r.status));
+            e.status = r.status;
+            throw e;
+          }
+          return j.audioContent;
+        });
+      });
+    };
+    /* Some voices refuse a pace setting. Ask again without it. */
+    return call(true).catch(function (e) { if (e.status === 400 && rate !== 1) { return call(false); } throw e; });
+  }
+
+  function cloudSay(text, gkey, gvoice, gen, finish, opts) {
+    var rate = parseFloat((opts && opts.rate) || settings.rate) || 1;
+    var fallBack = function (why) {
+      if (gen !== speakGen) { return; }
+      if (opts && opts.onCloudError) { opts.onCloudError(why); }
+      systemSay(text, gen, finish, opts);
+    };
+    synthRequest(text, gkey, gvoice, rate).then(function (b64) {
+      if (gen !== speakGen) { return; }
+      var bin = window.atob(b64), bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) { bytes[i] = bin.charCodeAt(i); }
+      if (lastClip) { try { URL.revokeObjectURL(lastClip); } catch (e) { /* ignore */ } }
+      lastClip = URL.createObjectURL(new Blob([bytes], { type: "audio/mpeg" }));
+      player.onended = finish;
+      player.onerror = function () { fallBack("The audio could not play."); };
+      player.src = lastClip;
+      var p = player.play();
+      if (p && p.catch) { p.catch(function () { fallBack("The iPad blocked the audio."); }); }
+      setTimeout(finish, Math.min(120000, 8000 + text.length * 110));
+    }).catch(function (e) { fallBack(clip(e && e.message, 140)); });
+  }
+
   function hush() {
     speakGen++;
-    if ("speechSynthesis" in window) { window.speechSynthesis.cancel(); }
+    stopSound();
     speaking = false;
     $("quiet").hidden = true;
     if (talkState === "speaking") { setTalk("idle"); }
     resumeWake();
   }
   $("quiet").addEventListener("click", hush);
+
+  /* British male voices from Google, curated ones first. Falls back to the curated
+     names alone when the list cannot be fetched. */
+  function fillGoogleVoices(gkey, keep) {
+    var sel = $("set-gvoice"), note = $("gvoice-note");
+    var build = function (names) {
+      while (sel.children.length > 1) { sel.removeChild(sel.lastChild); }
+      var seen = {};
+      var ordered = CURATED.filter(function (n) { return names.indexOf(n) !== -1; })
+        .concat(names.filter(function (n) { return CURATED.indexOf(n) === -1; }).sort());
+      if (keep && ordered.indexOf(keep) === -1) { ordered.push(keep); }
+      ordered.forEach(function (n) {
+        if (seen[n]) { return; }
+        seen[n] = true;
+        var o = document.createElement("option");
+        o.value = n;
+        o.textContent = n.replace(/^en-GB-/, "").replace(/^Chirp3-HD-/, "").replace(/-/g, " ") +
+          (CURATED.indexOf(n) !== -1 ? "  (shortlist)" : "");
+        sel.appendChild(o);
+      });
+      sel.value = keep || "";
+    };
+    if (!gkey) { build(keep ? [keep] : []); note.textContent = "Add a Google key to load the British voices."; return; }
+    build(CURATED.slice());
+    note.textContent = "Loading voices.";
+    fetch(GOOGLE_TTS + "voices?languageCode=en-GB&key=" + encodeURIComponent(gkey)).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) { throw new Error((j.error && j.error.message) || ("answered " + r.status)); }
+        var names = (j.voices || []).filter(function (v) { return v.ssmlGender === "MALE"; }).map(function (v) { return v.name; });
+        if (!names.length) { throw new Error("no voices returned"); }
+        build(names);
+        note.textContent = names.length + " British voices loaded. Pick one, then tap Preview voice.";
+      });
+    }).catch(function (e) {
+      note.textContent = "Google did not return the voice list: " + clip(e.message, 120);
+    });
+  }
 
   /* ------------------------------------------------------------------ */
   /* Location                                                            */
@@ -185,6 +322,7 @@
     if (typeof c.heading === "number" && !isNaN(c.heading) && c.heading >= 0 && (speed === null || speed > 1.5)) { pos.heading = c.heading; }
 
     gpsHealth();
+    followMap(false);
     weather.maybeRefresh();
   }
 
@@ -239,6 +377,77 @@
       weather.maybeRefresh();
     }
   });
+
+  /* ------------------------------------------------------------------ */
+  /* Live map (Google Maps), drawn behind the dashboard                  */
+  /* ------------------------------------------------------------------ */
+
+  var map = { obj: null, loading: false, failed: false, lastMove: 0 };
+
+  function mapFailed(msg) {
+    map.failed = true;
+    map.loading = false;
+    map.obj = null;
+    document.body.classList.remove("has-map");
+    $("map-wrap").hidden = true;
+    addMsg("note", msg);
+  }
+
+  function loadMap() {
+    if (!settings.gkey || map.obj || map.loading || map.failed) { return; }
+    map.loading = true;
+    window.__copilotMapReady = function () { map.loading = false; initMap(); };
+    /* Google calls this by name when the key is refused. */
+    window.gm_authFailure = function () {
+      mapFailed("Google refused the key for the map. Check that Maps JavaScript API is switched on and the key allows this site.");
+    };
+    var tag = document.createElement("script");
+    tag.async = true;
+    tag.src = "https://maps.googleapis.com/maps/api/js?key=" + encodeURIComponent(settings.gkey) +
+      "&v=weekly&loading=async&callback=__copilotMapReady";
+    tag.onerror = function () { mapFailed("The map could not load. Check the data connection, then reopen Copilot."); };
+    document.head.appendChild(tag);
+  }
+
+  function initMap() {
+    try {
+      var g = window.google.maps;
+      $("map-wrap").hidden = false;
+      document.body.classList.add("has-map");
+      var has = pos.lat !== null;
+      var opts = {
+        center: has ? { lat: pos.lat, lng: pos.lon } : { lat: 39.5, lng: -98.35 },
+        zoom: has ? 16 : 4,
+        heading: 0, tilt: 45,
+        mapId: "DEMO_MAP_ID",
+        disableDefaultUI: true, gestureHandling: "none",
+        keyboardShortcuts: false, clickableIcons: false, isFractionalZoomEnabled: true
+      };
+      if (g.ColorScheme) { opts.colorScheme = g.ColorScheme.DARK; }
+      if (g.RenderingType) { opts.renderingType = g.RenderingType.VECTOR; }
+      map.obj = new g.Map($("map"), opts);
+      try { new g.TrafficLayer().setMap(map.obj); } catch (e) { /* traffic is optional */ }
+      followMap(true);
+    } catch (e) {
+      mapFailed("The map could not start: " + clip(e && e.message, 120));
+    }
+  }
+
+  /* Keeps the map centred on the truck, nose up, zoomed out as speed rises. */
+  function followMap(force) {
+    if (!map.obj || pos.lat === null) { return; }
+    var now = Date.now();
+    if (!force && now - map.lastMove < 900) { return; }
+    map.lastMove = now;
+    var mph = pos.speed === null ? 0 : pos.speed * 2.23694;
+    var cam = { center: { lat: pos.lat, lng: pos.lon }, zoom: mph > 55 ? 14.5 : mph > 30 ? 15.5 : 16.5, tilt: 45 };
+    if (pos.heading !== null) { cam.heading = pos.heading; }
+    try {
+      if (typeof map.obj.moveCamera === "function") { map.obj.moveCamera(cam); }
+      else { map.obj.setCenter(cam.center); }
+    } catch (e) { /* a dropped frame is fine */ }
+    $("puck").removeAttribute("hidden");   /* SVG has no .hidden property */
+  }
 
   /* ------------------------------------------------------------------ */
   /* Weather (National Weather Service, no key needed)                   */
@@ -471,7 +680,9 @@
       "Never ask the driver to read, type or look at the screen for long. When a place or route is requested, call the matching tool instead of describing how to get there.",
       "You cannot see email, calendar, messages or live vehicle data from this dashboard yet. If asked for those, say so in one sentence and offer what you can do.",
       "If the driver describes a warning light or a car problem, explain what it usually means, how urgent it is, and whether it is safe to keep driving. Say plainly when they should pull over.",
-      "Be direct. No filler, no pleasantries, no hedging.",
+      settings.persona === "butler"
+        ? "Manner: a composed English butler in the classic tradition. Formal, economical, unhurried, with an occasional dry aside. Address the driver as sir. Keep the wit light and never let it delay the answer. Do not imitate, quote or name any film character or actor."
+        : "Be direct. No filler, no pleasantries, no hedging.",
       "Current context: " + JSON.stringify(ctx)
     ].join("\n");
   }
@@ -737,6 +948,9 @@
     $("set-autoopen").checked = !!settings.autoopen;
     $("set-wake").checked = !!settings.wake;
     $("set-wakeword").value = settings.wakeword;
+    $("set-persona").value = settings.persona;
+    $("set-gkey").value = settings.gkey;
+    fillGoogleVoices(settings.gkey, settings.gvoice);
   }
   function readSettings() {
     settings.key = $("set-key").value.trim();
@@ -749,22 +963,38 @@
     settings.autoopen = $("set-autoopen").checked;
     settings.wake = $("set-wake").checked;
     settings.wakeword = ($("set-wakeword").value.trim() || "jarvis").toLowerCase();
+    settings.persona = $("set-persona").value || "standard";
+    settings.gkey = $("set-gkey").value.trim();
+    settings.gvoice = settings.gkey ? ($("set-gvoice").value || "") : "";
   }
   $("open-settings").addEventListener("click", function () { loadVoices(); fillSettings(); openDialog($("dlg-settings")); });
+  $("set-gkey").addEventListener("change", function () {
+    fillGoogleVoices($("set-gkey").value.trim(), $("set-gvoice").value);
+  });
   $("settings-form").addEventListener("submit", function (ev) {
     ev.preventDefault();
+    var oldKey = settings.gkey;
     readSettings();
     store.set("copilot.settings", settings);
     chip("chip-ai", settings.key ? "good" : "off");
     closeDialog($("dlg-settings"));
+    /* A new or changed Google key needs a clean start so the map loads once, with that key. */
+    if (settings.gkey !== oldKey && (map.obj || map.loading || map.failed || settings.gkey)) {
+      if (started) { window.location.reload(); return; }
+    }
     pauseWake();
     resumeWake();
   });
   $("test-voice").addEventListener("click", function () {
-    var keep = { voice: settings.voice, rate: settings.rate };
-    settings.voice = $("set-voice").value || "";
-    settings.rate = $("set-rate").value || "1";
-    speak("This is how I will sound in the car.", function () { settings.voice = keep.voice; settings.rate = keep.rate; });
+    unlockAudio();
+    var note = $("gvoice-note");
+    speak("Good evening. The roads are clear, and I have taken the liberty of checking the weather ahead.", null, {
+      gkey: $("set-gkey").value.trim(),
+      gvoice: $("set-gvoice").value || "",
+      voice: $("set-voice").value || "",
+      rate: $("set-rate").value || "1",
+      onCloudError: function (why) { note.textContent = "That voice did not play, so the iPad voice was used. " + why; }
+    });
   });
   $("wipe").addEventListener("click", function () {
     store.del("copilot.settings");
@@ -797,9 +1027,13 @@
     $("start").hidden = true;
     wake.wanted = true;
     holdScreen();
+    unlockAudio();
     startLocation();
+    loadMap();
     /* The first spoken line must come from a tap. This one unlocks every later alert. */
-    speak("Copilot is on.");
+    var hour = new Date().getHours();
+    var greeting = hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening";
+    speak(settings.persona === "butler" ? greeting + ", sir. Copilot is at your service." : "Copilot is on.");
     renderCluster();
   });
 
