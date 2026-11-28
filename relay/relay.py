@@ -292,7 +292,13 @@ def check():
 
 def run():
     conf = load()
-    state = {"msg": conf.get("msg") or max_rowid(), "call": conf.get("call") or max_call()}
+    while True:   # until macOS lets this read Messages, wait quietly and say why in the log
+        try:
+            state = {"msg": conf.get("msg") or max_rowid(), "call": conf.get("call") or max_call()}
+            break
+        except sqlite3.Error as e:
+            log("waiting for Full Disk Access: " + str(e)[:80])
+            time.sleep(20)
     by_handle, by_name = contacts()
     book_at, people, people_at, active, fails, answers = time.time(), [], 0, False, 0, []
     log("relay started")
