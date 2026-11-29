@@ -40,7 +40,7 @@
     <div class="row"><button id="mic" disabled>A: voice filter on</button><button id="mic2" disabled>B: voice filter off</button><div id="meter"><i></i></div></div>
     <div class="state" style="margin-top:8px">Try A for 20 seconds, close it, then B for 20 seconds. Each time: stay silent for 10 seconds, then say one sentence. Tell me which one the music sounds right in.</div></li>
   <li><b>Say "Hey Jarvis" five times in A, then five times in B.</b> <span id="s5" class="state">Open a microphone in step 4 first.</span>
-    <div class="state" style="margin-top:8px">Music playing at the volume you really drive with. Leave two seconds between each. The count below shows how many he caught. Proof 4.</div>
+    <div class="state" style="margin-top:8px">Music playing at the volume you really drive with. Leave two seconds between each. The count below shows how many he caught. Proof 5.</div>
     <div class="row" style="font-size:22px"><span>A caught: <b id="ca">0</b></span><span>B caught: <b id="cb">0</b></span></div></li>
   <li><b>Open the real apps.</b> <span class="state">First give each app its place once: open it, flick its window to the right side, and flick Copilot to the left. Then tap each button here and tell me which came up beside Copilot.</span>
     <div class="row">
@@ -135,6 +135,7 @@
     player.addListener("not_ready", function () { set("s2", "Player went offline.", "bad"); log("player not ready"); });
     player.addListener("ready", function (d) {
       deviceId = d.device_id; set("s2", "Player ready inside this window.", "ok"); log("player ready");
+      if (readyGo) { var go = readyGo; readyGo = null; go(); }
       ["play", "pause", "duck", "full", "mic", "mic2"].forEach(function (id) { $(id).disabled = false; });
     });
     player.addListener("player_state_changed", function (st) {
@@ -146,11 +147,40 @@
     player.connect().then(function (ok) { log("player connect: " + ok); if (!ok) { set("s2", "The player could not connect.", "bad"); } });
     set("s2", "Starting...");
   };
+  /* Spotify can take a few seconds to list a new player, and sometimes lists it under another id.
+     Look it up by name, and if it never appears, connect the player again. */
+  var readyGo = null;
+  function sleep(ms) { return new Promise(function (ok) { setTimeout(ok, ms); }); }
+  function listed() {
+    return api("GET", "/me/player/devices").then(function (j) {
+      var list = (j && j.devices) || [];
+      var hit = list.filter(function (d) { return d.id === deviceId; })[0] || list.filter(function (d) { return d.name === "Copilot"; })[0];
+      log("Spotify lists " + list.length + " player(s), this one " + (hit ? "found" : "missing"));
+      return hit ? hit.id : "";
+    });
+  }
+  function reconnect() {
+    log("connecting the player again");
+    var wait = new Promise(function (ok) { readyGo = ok; setTimeout(ok, 8000); });
+    player.disconnect();
+    return sleep(400).then(function () { return player.connect(); }).then(function () { return wait; });
+  }
+  function moveHere(tries) {
+    return api("PUT", "/me/player", { device_ids: [deviceId], play: true }).catch(function (e) {
+      if (!/device not found/i.test(e.message) || tries <= 0) { throw e; }
+      set("s3", "Waiting for Spotify to see this player...");
+      return sleep(1500).then(listed).then(function (id) {
+        if (id && id !== deviceId) { log("player listed under a new id"); deviceId = id; }
+        if (!id && tries === 3) { return reconnect(); }
+      }).then(function () { return moveHere(tries - 1); });
+    });
+  }
   $("play").onclick = function () {
     if (player && player.activateElement) { player.activateElement(); }
-    api("PUT", "/me/player", { device_ids: [deviceId], play: true }).then(function () { log("playback moved to this window"); return new Promise(function (ok) { setTimeout(ok, 2500); }); })
+    set("s3", "Starting...");
+    moveHere(5).then(function () { log("playback moved to this window"); return sleep(2500); })
       .then(function () { return player.getCurrentState(); })
-      .then(function (st) { if (!st || st.paused) { log("nothing resumed, starting your liked songs"); return api("PUT", "/me/player/play?device_id=" + encodeURIComponent(deviceId), { context_uri: "spotify:collection:tracks" }).catch(function (e) { log("liked songs: " + e.message); return player.resume(); }); } })
+      .then(function (st) { if (st && !st.paused && /^(Starting|Waiting)/.test($("s3").textContent)) { set("s3", "Playing.", "ok"); } if (!st || st.paused) { log("nothing resumed, starting your liked songs"); return api("PUT", "/me/player/play?device_id=" + encodeURIComponent(deviceId), { context_uri: "spotify:collection:tracks" }).catch(function (e) { log("liked songs: " + e.message); return player.resume(); }); } })
       .catch(function (e) { set("s3", "Could not start: " + e.message, "bad"); log("play failed: " + e.message); });
   };
   $("pause").onclick = function () { if (player) { player.pause(); } };
