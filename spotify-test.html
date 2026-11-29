@@ -35,9 +35,9 @@
     <div class="row"><button id="start" disabled>Start player</button></div></li>
   <li><b>Play music.</b> <span id="s3" class="state">Nothing playing.</span>
     <div class="row"><button id="play" disabled>Play</button><button id="pause" class="quiet" disabled>Pause</button><button id="duck" class="quiet" disabled>Lower</button><button id="full" class="quiet" disabled>Normal</button></div></li>
-  <li><b>Open the microphone while it plays.</b> <span id="s4" class="state">Microphone closed.</span>
-    <div class="row"><button id="mic" disabled>Open microphone</button><div id="meter"><i></i></div></div>
-    <div class="state" style="margin-top:8px">With the music playing and you silent, the bar should stay low. Say a sentence: it should jump. Then tell me whether the music kept playing and how it sounded.</div></li>
+  <li><b>Open the microphone while it plays, two ways.</b> <span id="s4" class="state">Microphone closed.</span>
+    <div class="row"><button id="mic" disabled>A: voice filter on</button><button id="mic2" disabled>B: voice filter off</button><div id="meter"><i></i></div></div>
+    <div class="state" style="margin-top:8px">Try A for 20 seconds, close it, then B for 20 seconds. Each time: stay silent for 10 seconds, then say one sentence. Tell me which one the music sounds right in. Round two, proof 2.</div></li>
 </ol>
 
 <div class="row"><button id="back" class="quiet">Back to Copilot</button></div>
@@ -126,7 +126,7 @@
     player.addListener("not_ready", function () { set("s2", "Player went offline.", "bad"); log("player not ready"); });
     player.addListener("ready", function (d) {
       deviceId = d.device_id; set("s2", "Player ready inside this window.", "ok"); log("player ready");
-      ["play", "pause", "duck", "full", "mic"].forEach(function (id) { $(id).disabled = false; });
+      ["play", "pause", "duck", "full", "mic", "mic2"].forEach(function (id) { $(id).disabled = false; });
     });
     player.addListener("player_state_changed", function (st) {
       if (!st) { return; }
@@ -148,11 +148,19 @@
   $("duck").onclick = function () { if (player) { player.setVolume(0.12).then(function () { log("volume lowered"); }); } };
   $("full").onclick = function () { if (player) { player.setVolume(0.6).then(function () { log("volume normal"); }); } };
 
-  $("mic").onclick = function () {
-    if (micStream) { micStream.getTracks().forEach(function (t) { t.stop(); }); micStream = null; if (micCtx) { micCtx.close(); micCtx = null; } set("s4", "Microphone closed."); $("mic").textContent = "Open microphone"; log("microphone closed"); return; }
+  function micClose() {
+    micStream.getTracks().forEach(function (t) { t.stop(); }); micStream = null;
+    if (micCtx) { micCtx.close(); micCtx = null; }
+    set("s4", "Microphone closed."); $("mic").textContent = "A: voice filter on"; $("mic2").textContent = "B: voice filter off"; log("microphone closed");
+  }
+  $("mic").onclick = function () { micOpen(true, $("mic")); };
+  $("mic2").onclick = function () { micOpen(false, $("mic2")); };
+  function micOpen(filter, btn) {
+    if (micStream) { micClose(); return; }
     var t0 = Date.now();
-    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }).then(function (s) {
-      micStream = s; $("mic").textContent = "Close microphone";
+    log("opening microphone, voice filter " + (filter ? "ON" : "OFF") + (navigator.audioSession ? ", audio session: " + navigator.audioSession.type : ""));
+    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: filter, noiseSuppression: filter, autoGainControl: filter } }).then(function (s) {
+      micStream = s; btn.textContent = "Close microphone";
       var tr = s.getAudioTracks()[0], st = tr.getSettings ? tr.getSettings() : {};
       var AC = window.AudioContext || window.webkitAudioContext; micCtx = new AC();
       var an = micCtx.createAnalyser(); an.fftSize = 1024; micCtx.createMediaStreamSource(s).connect(an);
@@ -168,12 +176,12 @@
         var rms = Math.sqrt(sum / buf.length);
         peak = Math.max(peak, rms); quiet = Math.min(quiet, rms); n++;
         $("meter").firstElementChild.style.width = Math.min(100, Math.round(rms * 600)) + "%";
-        if (n % 300 === 0) { log("mic level: quietest " + quiet.toFixed(4) + ", loudest " + peak.toFixed(4)); peak = 0; quiet = 1;
+        if (n % 300 === 0) { log((filter ? "A" : "B") + " mic level: quietest " + quiet.toFixed(4) + ", loudest " + peak.toFixed(4)); peak = 0; quiet = 1;
           if (player) { player.getCurrentState().then(function (ps) { log("music while mic is open: " + (ps ? (ps.paused ? "PAUSED" : "playing") : "no state")); }); } }
         requestAnimationFrame(tick);
       })();
     }).catch(function (e) { set("s4", "Microphone refused: " + e.message, "bad"); log("microphone failed: " + e.name + " " + e.message); });
-  };
+  }
 })();
 </script>
 <script src="https://sdk.scdn.co/spotify-player.js"></script>
