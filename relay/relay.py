@@ -231,8 +231,10 @@ def send_text(who, text, by_handle, by_name):
 
 # ---------- Find: a fact in Contacts or in the messages ----------
 
-ADDR = re.compile(r"\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9'.-]+\s+){0,4}"
-                  r"(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|pl|place|way|pkwy|parkway|hwy|highway|ter|terrace|cir|circle|trl|trail)\b\.?", re.I)
+# A house number, then words that are not a quantity ("5 minutes", "2 people"), then a street type.
+ADDR = re.compile(r"\b\d{1,6}\s+" + r"(?!(?:min|minute|hour|hr|day|week|month|year|time|people|more|of|to|in|at|on|the|a|an|for|and|or|is|was|are|way|pm|am|percent|dollar|buck|mile|block|star|other|different|new|big|little|good|bad|point|lb|pound|oz|ft|feet|inch|piece|kid|guy|girl|car|game|thing|second|sec|night|bed|bedroom|bath|unit|floor|door)s?\b)"
+                  r"(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9'.-]+\s+){1,3}"
+                  r"(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|pl|place|pkwy|parkway|hwy|highway|ter|terrace|cir|circle|trl|trail)\b\.?", re.I)
 SKIP = set("the and for her his their our your you what whats where when who with from that this have has was are can could find get send give tell about address".split())
 
 
@@ -325,7 +327,9 @@ def find(who, about, by_handle, by_name):
             out["contact"], keys = found[0], found[1]
         out["addresses"] = [{"name": n, "address": a} for n, a in cards(who)][:4]
     if keys:
-        out["messages"] = search_texts(keys, [] if want_addr else words, want_addr, by_handle)
+        got = search_texts(keys, [] if want_addr else words, want_addr, by_handle, limit=12)
+        # what they wrote comes before what the driver wrote: an address the driver sent is usually the driver's own
+        out["messages"] = ([m for m in got if m["from"] != "me"] + [m for m in got if m["from"] == "me"])[:8]
     if who and not out["messages"] and not out["addresses"]:
         names = [t for t in re.findall(r"[a-z']+", who.lower()) if len(t) > 2]
         if names:

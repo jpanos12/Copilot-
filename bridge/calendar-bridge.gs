@@ -254,7 +254,7 @@ function handle_(req) {
   if (req.action === "mail_find") {
     var mq = String(req.q || "").replace(/[\r\n]+/g, " ").trim().slice(0, 200);
     if (!mq) { return { ok: false, error: "Nothing to search for." }; }
-    var addrRe = /\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9'.-]+\s+){0,4}(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|pl|place|way|pkwy|parkway|hwy|highway|ter|terrace|cir|circle|trl|trail)\b\.?(?:[,\s]+[A-Za-z .]{2,30},?\s+[A-Z]{2}(?:\s+\d{5})?)?/gi;
+    var addrRe = /\b\d{1,6}\s+(?!(?:min|minute|hour|hr|day|week|month|year|time|people|more|of|to|in|at|on|the|a|an|for|and|or|is|was|are|way|pm|am|percent|dollar|buck|mile|block|star|other|different|new|big|little|good|bad|point|lb|pound|oz|ft|feet|inch|piece|kid|guy|girl|car|game|thing|second|sec|night|bed|bedroom|bath|unit|floor|door)s?\b)(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9'.-]+\s+){1,3}(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|pl|place|pkwy|parkway|hwy|highway|ter|terrace|cir|circle|trl|trail)\b\.?(?:[,\s]+[A-Za-z .]{2,30},?\s+[A-Z]{2}(?:\s+\d{5})?)?/gi;
     return { ok: true, mail: GmailApp.search(mq, 0, 6).map(function (t) {
       var ms = t.getMessages(), last = ms[ms.length - 1], hits = [];
       ms.slice(-6).forEach(function (m) {
