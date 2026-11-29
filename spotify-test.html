@@ -40,12 +40,12 @@
     <div class="row"><button id="mic" disabled>A: voice filter on</button><button id="mic2" disabled>B: voice filter off</button><div id="meter"><i></i></div></div>
     <div class="state" style="margin-top:8px">Try A for 20 seconds, close it, then B for 20 seconds. Each time: stay silent for 10 seconds, then say one sentence. Tell me which one the music sounds right in.</div></li>
   <li><b>Say "Hey Jarvis" five times in A, then five times in B.</b> <span id="s5" class="state">Open a microphone in step 4 first.</span>
-    <div class="state" style="margin-top:8px">Music playing at the volume you really drive with. Leave two seconds between each. The count below shows how many he caught. Round three, proof 3.</div>
+    <div class="state" style="margin-top:8px">Music playing at the volume you really drive with. Leave two seconds between each. The count below shows how many he caught. Proof 4.</div>
     <div class="row" style="font-size:22px"><span>A caught: <b id="ca">0</b></span><span>B caught: <b id="cb">0</b></span></div></li>
-  <li><b>Open the real apps.</b> <span class="state">Tap each one. Tell me which opened beside Copilot and which did nothing.</span>
+  <li><b>Open the real apps.</b> <span class="state">First give each app its place once: open it, flick its window to the right side, and flick Copilot to the left. Then tap each button here and tell me which came up beside Copilot.</span>
     <div class="row">
       <a class="app" href="sms:">Messages</a><a class="app" href="googlegmail://">Gmail</a><a class="app" href="claude://">Claude</a>
-      <a class="app" href="slack://open">Slack</a><a class="app" href="notion://">Notion</a><a class="app" href="calshow:">Calendar</a>
+      <a class="app" href="slack://open">Slack</a><a class="app" href="notion://">Notion</a><a class="app" href="googlecalendar://">Google Calendar</a>
     </div></li>
 </ol>
 
@@ -162,7 +162,7 @@
   function wakeStart(ctx, stream, filter) {
     wk.mode = filter ? "A" : "B"; wk.queue = []; wk.best = 0; wk.lvl = 0;
     set("s5", "Loading the detector...");
-    var ready = window.CopilotWake ? Promise.resolve() : new Promise(function (ok, bad) { var el = document.createElement("script"); el.src = "wake/wake.js?p=3"; el.onload = ok; el.onerror = function () { bad(new Error("detector files did not download")); }; document.head.appendChild(el); });
+    var ready = window.CopilotWake ? Promise.resolve() : new Promise(function (ok, bad) { var el = document.createElement("script"); el.src = "wake/wake.js?p=4"; el.onload = ok; el.onerror = function () { bad(new Error("detector files did not download")); }; document.head.appendChild(el); });
     ready.then(function () { return window.CopilotWake.load(); }).then(function () {
       if (!micStream) { return; }
       window.CopilotWake.reset();

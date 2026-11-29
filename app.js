@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "5.10";
+  var VERSION = "5.11";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -4210,7 +4210,15 @@
   /* ------------------------------------------------------------------ */
 
   var feed = { since: store.get("copilot.feed.since", Date.now()), busy: false, relay: 0, off: false };
+  /* Whether the Spotify sign-in made on the proof page is visible from inside Copilot itself. */
+  function spotifyLine() {
+    var el = $("spotify-note"), has = false;
+    if (!el) { return; }
+    try { has = !!window.localStorage.getItem("copilot.spotify"); } catch (e) { has = false; }
+    el.textContent = has ? "Spotify: the sign-in is visible inside Copilot." : "Spotify: no sign-in is visible inside Copilot yet.";
+  }
   function relayLine() {
+    spotifyLine();
     if (!calOn()) { return "Mac relay: needs the calendar link in Settings."; }
     if (!feed.relay) { return "Mac relay: not connected yet."; }
     var mins = Math.round((Date.now() - feed.relay) / 60000);
