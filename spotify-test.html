@@ -22,6 +22,7 @@
   #meter i { display: block; height: 100%; width: 0; background: #3fd2f0; }
   #log { white-space: pre-wrap; font: 14px/1.5 ui-monospace, Menlo, monospace; background: #0b161c; border-radius: 10px; padding: 12px 14px; margin-top: 18px; color: #b9cbd3; max-width: 100%; overflow-wrap: anywhere; }
   a { color: #3fd2f0; }
+  a.app { display: inline-block; font-weight: 600; color: #e8f1f5; background: #17303b; border-radius: 10px; padding: 12px 18px; min-height: 24px; margin: 6px 8px 0 0; text-decoration: none; }
 </style>
 </head>
 <body>
@@ -37,7 +38,15 @@
     <div class="row"><button id="play" disabled>Play</button><button id="pause" class="quiet" disabled>Pause</button><button id="duck" class="quiet" disabled>Lower</button><button id="full" class="quiet" disabled>Normal</button></div></li>
   <li><b>Open the microphone while it plays, two ways.</b> <span id="s4" class="state">Microphone closed.</span>
     <div class="row"><button id="mic" disabled>A: voice filter on</button><button id="mic2" disabled>B: voice filter off</button><div id="meter"><i></i></div></div>
-    <div class="state" style="margin-top:8px">Try A for 20 seconds, close it, then B for 20 seconds. Each time: stay silent for 10 seconds, then say one sentence. Tell me which one the music sounds right in. Round two, proof 2.</div></li>
+    <div class="state" style="margin-top:8px">Try A for 20 seconds, close it, then B for 20 seconds. Each time: stay silent for 10 seconds, then say one sentence. Tell me which one the music sounds right in.</div></li>
+  <li><b>Say "Hey Jarvis" five times in A, then five times in B.</b> <span id="s5" class="state">Open a microphone in step 4 first.</span>
+    <div class="state" style="margin-top:8px">Music playing at the volume you really drive with. Leave two seconds between each. The count below shows how many he caught. Round three, proof 3.</div>
+    <div class="row" style="font-size:22px"><span>A caught: <b id="ca">0</b></span><span>B caught: <b id="cb">0</b></span></div></li>
+  <li><b>Open the real apps.</b> <span class="state">Tap each one. Tell me which opened beside Copilot and which did nothing.</span>
+    <div class="row">
+      <a class="app" href="sms:">Messages</a><a class="app" href="googlegmail://">Gmail</a><a class="app" href="claude://">Claude</a>
+      <a class="app" href="slack://open">Slack</a><a class="app" href="notion://">Notion</a><a class="app" href="calshow:">Calendar</a>
+    </div></li>
 </ol>
 
 <div class="row"><button id="back" class="quiet">Back to Copilot</button></div>
@@ -148,7 +157,65 @@
   $("duck").onclick = function () { if (player) { player.setVolume(0.12).then(function () { log("volume lowered"); }); } };
   $("full").onclick = function () { if (player) { player.setVolume(0.6).then(function () { log("volume normal"); }); } };
 
+  /* The same "Hey Jarvis" detector Copilot uses, counting what it catches in each microphone mode. */
+  var wk = { node: null, src: null, queue: [], busy: false, best: 0, cool: 0, mode: "A", lvl: 0 };
+  function wakeStart(ctx, stream, filter) {
+    wk.mode = filter ? "A" : "B"; wk.queue = []; wk.best = 0; wk.lvl = 0;
+    set("s5", "Loading the detector...");
+    var ready = window.CopilotWake ? Promise.resolve() : new Promise(function (ok, bad) { var el = document.createElement("script"); el.src = "wake/wake.js?p=3"; el.onload = ok; el.onerror = function () { bad(new Error("detector files did not download")); }; document.head.appendChild(el); });
+    ready.then(function () { return window.CopilotWake.load(); }).then(function () {
+      if (!micStream) { return; }
+      window.CopilotWake.reset();
+      var ratio = ctx.sampleRate / 16000, frame = new Float32Array(1280), fill = 0, sum = 0, cnt = 0, pos = 0, next = ratio;
+      wk.src = ctx.createMediaStreamSource(stream);
+      wk.node = ctx.createScriptProcessor(4096, 1, 1);
+      wk.node.onaudioprocess = function (ev) {
+        var d = ev.inputBuffer.getChannelData(0);
+        for (var i = 0; i < d.length; i++) {
+          sum += d[i]; cnt++; pos++;
+          if (pos >= next) {
+            frame[fill++] = sum / cnt * 32767; sum = 0; cnt = 0; next += ratio;
+            if (fill === 1280) {
+              fill = 0;
+              var f = new Float32Array(frame), e = 0;
+              for (var k = 0; k < f.length; k++) { e += f[k] * f[k]; }
+              var rms = Math.sqrt(e / f.length);
+              wk.lvl = wk.lvl ? wk.lvl * 0.9 + rms * 0.1 : rms;
+              /* With the voice filter off the iPad adds no gain of its own, so bring the level up to a normal speaking level. */
+              if (!filter) { var g = Math.max(1, Math.min(40, 1500 / Math.max(1, wk.lvl))); for (var m = 0; m < f.length; m++) { f[m] = Math.max(-32767, Math.min(32767, f[m] * g)); } }
+              if (wk.queue.length < 8) { wk.queue.push(f); }
+              wakePump();
+            }
+          }
+        }
+        if (pos > 1e8) { next -= pos; pos = 0; }
+      };
+      wk.src.connect(wk.node); wk.node.connect(ctx.destination);
+      set("s5", "Listening for \"Hey Jarvis\" in mode " + wk.mode + ".", "ok");
+      log("detector running in mode " + wk.mode);
+    }).catch(function (e) { set("s5", "Detector failed: " + e.message, "bad"); log("detector failed: " + e.message); });
+  }
+  function wakePump() {
+    if (wk.busy || !wk.queue.length) { return; }
+    wk.busy = true;
+    window.CopilotWake.feed(wk.queue.shift()).then(function (score) {
+      wk.busy = false;
+      if (score > wk.best) { wk.best = score; }
+      if (score >= 0.5 && Date.now() > wk.cool) {
+        wk.cool = Date.now() + 2000;
+        var el = $(wk.mode === "A" ? "ca" : "cb"); el.textContent = String(Number(el.textContent) + 1);
+        log("HEARD Hey Jarvis in mode " + wk.mode + ", score " + score.toFixed(2));
+      }
+      wakePump();
+    }, function () { wk.busy = false; });
+  }
+  function wakeStop() {
+    try { if (wk.node) { wk.node.onaudioprocess = null; wk.node.disconnect(); } if (wk.src) { wk.src.disconnect(); } } catch (e) { /* ignore */ }
+    wk.node = null; wk.src = null; wk.queue = [];
+    log("mode " + wk.mode + " best score " + wk.best.toFixed(2) + ", caught A " + $("ca").textContent + " B " + $("cb").textContent);
+  }
   function micClose() {
+    wakeStop();
     micStream.getTracks().forEach(function (t) { t.stop(); }); micStream = null;
     if (micCtx) { micCtx.close(); micCtx = null; }
     set("s4", "Microphone closed."); $("mic").textContent = "A: voice filter on"; $("mic2").textContent = "B: voice filter off"; log("microphone closed");
@@ -165,6 +232,7 @@
       var AC = window.AudioContext || window.webkitAudioContext; micCtx = new AC();
       var an = micCtx.createAnalyser(); an.fftSize = 1024; micCtx.createMediaStreamSource(s).connect(an);
       var buf = new Float32Array(an.fftSize), peak = 0, quiet = 1, n = 0;
+      wakeStart(micCtx, s, filter);
       set("s4", "Microphone open: " + (tr.label || "unnamed") + ".", "ok");
       log("microphone open in " + (Date.now() - t0) + " ms: " + (tr.label || "?") + " | " + (st.sampleRate || "?") + " Hz, context " + micCtx.sampleRate + " Hz, echo cancel " + st.echoCancellation);
       tr.onended = function () { set("s4", "The iPad took the microphone away.", "bad"); log("microphone ended by the system"); };
@@ -176,7 +244,7 @@
         var rms = Math.sqrt(sum / buf.length);
         peak = Math.max(peak, rms); quiet = Math.min(quiet, rms); n++;
         $("meter").firstElementChild.style.width = Math.min(100, Math.round(rms * 600)) + "%";
-        if (n % 300 === 0) { log((filter ? "A" : "B") + " mic level: quietest " + quiet.toFixed(4) + ", loudest " + peak.toFixed(4)); peak = 0; quiet = 1;
+        if (n % 600 === 0) { log((filter ? "A" : "B") + " mic level: quietest " + quiet.toFixed(4) + ", loudest " + peak.toFixed(4) + ", best score " + wk.best.toFixed(2)); peak = 0; quiet = 1;
           if (player) { player.getCurrentState().then(function (ps) { log("music while mic is open: " + (ps ? (ps.paused ? "PAUSED" : "playing") : "no state")); }); } }
         requestAnimationFrame(tick);
       })();

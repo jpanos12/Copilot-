@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "5.9";
+  var VERSION = "5.10";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
