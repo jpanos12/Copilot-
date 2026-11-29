@@ -207,7 +207,7 @@ function handle_(req) {
   }
   /* Something for the Mac to do: read a thread, send a text, fetch a page. Copilot asks, then collects the answer. */
   if (req.action === "job") {
-    var kinds = ["thread", "send", "web"], jk = String(req.kind || "");
+    var kinds = ["thread", "send", "web", "find"], jk = String(req.kind || "");
     if (kinds.indexOf(jk) === -1) { return { ok: false, error: "Unknown job." }; }
     if (!p.getProperty("RELAY_KEY")) { return { ok: false, error: "The Mac relay is not connected." }; }
     var lock2 = LockService.getScriptLock();
@@ -249,6 +249,20 @@ function handle_(req) {
   }
   if (req.action === "mail") {
     return { ok: true, mail: listMail_() };
+  }
+  /* A search of the mailbox for one fact, such as an address someone sent. Street addresses found in a thread are pulled out. */
+  if (req.action === "mail_find") {
+    var mq = String(req.q || "").replace(/[\r\n]+/g, " ").trim().slice(0, 200);
+    if (!mq) { return { ok: false, error: "Nothing to search for." }; }
+    var addrRe = /\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9'.-]+\s+){0,4}(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|pl|place|way|pkwy|parkway|hwy|highway|ter|terrace|cir|circle|trl|trail)\b\.?(?:[,\s]+[A-Za-z .]{2,30},?\s+[A-Z]{2}(?:\s+\d{5})?)?/gi;
+    return { ok: true, mail: GmailApp.search(mq, 0, 6).map(function (t) {
+      var ms = t.getMessages(), last = ms[ms.length - 1], hits = [];
+      ms.slice(-6).forEach(function (m) {
+        (String(m.getPlainBody() || "").replace(/\s+/g, " ").match(addrRe) || []).forEach(function (h) { h = h.trim(); if (hits.length < 4 && hits.indexOf(h) === -1) { hits.push(h); } });
+      });
+      return { id: t.getId(), from: last.getFrom(), subject: t.getFirstMessageSubject() || "(no subject)", when: last.getDate().getTime(),
+        hits: hits, snippet: String(last.getPlainBody() || "").replace(/\s+/g, " ").slice(0, 400) };
+    }) };
   }
   if (req.action === "mail_read") {
     var th = GmailApp.getThreadById(String(req.id || ""));

@@ -229,6 +229,112 @@ def send_text(who, text, by_handle, by_name):
     return {"ok": True, "sent": name}
 
 
+# ---------- Find: a fact in Contacts or in the messages ----------
+
+ADDR = re.compile(r"\b\d{1,6}\s+(?:[NSEW]\.?\s+)?(?:[A-Za-z0-9'.-]+\s+){0,4}"
+                  r"(?:st|street|ave|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|ct|court|pl|place|way|pkwy|parkway|hwy|highway|ter|terrace|cir|circle|trl|trail)\b\.?", re.I)
+SKIP = set("the and for her his their our your you what whats where when who with from that this have has was are can could find get send give tell about address".split())
+
+
+def cards(who):
+    """Street addresses on contact cards whose name holds every word of `who`."""
+    toks = [t for t in re.findall(r"[a-z0-9']+", (who or "").lower()) if t]
+    out = []
+    if not toks:
+        return out
+    for path in glob.glob(os.path.join(BOOKS, "Sources", "*", "AddressBook-v22.abcddb")) + [os.path.join(BOOKS, "AddressBook-v22.abcddb")]:
+        if not os.path.exists(path):
+            continue
+        try:
+            con = db(path)
+            for pk, first, last, org in con.execute("select Z_PK, ZFIRSTNAME, ZLASTNAME, ZORGANIZATION from ZABCDRECORD"):
+                full = (" ".join(x for x in (first, last) if x) or (org or "")).strip()
+                if not full or not all(t in full.lower().split() for t in toks):
+                    continue
+                for street, city, state, zipc in con.execute("select ZSTREET, ZCITY, ZSTATE, ZZIPCODE from ZABCDPOSTALADDRESS where ZOWNER = ?", (pk,)):
+                    a = ", ".join(x for x in ((street or "").replace("\n", " ").strip(), (city or "").strip(), " ".join(y for y in ((state or "").strip(), (zipc or "").strip()) if y)) if x)
+                    if a and (full, a) not in out:
+                        out.append((full, a))
+            con.close()
+        except sqlite3.Error:
+            continue
+    return out
+
+
+def search_texts(keys, words, want_addr, by_handle, limit=8):
+    """Messages with one person (keys) or, with no keys, the most recent messages from anyone, newest first."""
+    con = db(CHAT)
+    if keys:
+        hids = [str(rid) for rid, hid in con.execute("select ROWID, id from handle") if handle_key(hid) in keys]
+        if not hids:
+            con.close()
+            return []
+        marks = ",".join(hids)
+        rows = con.execute(
+            "select m.text, m.attributedBody, m.is_from_me, m.date, h.id from message m "
+            "left join handle h on h.ROWID = m.handle_id "
+            "left join chat_message_join j on j.message_id = m.ROWID left join chat c on c.ROWID = j.chat_id "
+            "where coalesce(m.associated_message_type, 0) = 0 and (m.handle_id in (" + marks + ") or (m.is_from_me = 1 and c.style != 43 "
+            "and j.chat_id in (select chat_id from chat_handle_join where handle_id in (" + marks + ")))) "
+            "order by m.ROWID desc limit 6000").fetchall()
+    else:
+        rows = con.execute(
+            "select m.text, m.attributedBody, m.is_from_me, m.date, h.id from message m left join handle h on h.ROWID = m.handle_id "
+            "where coalesce(m.associated_message_type, 0) = 0 order by m.ROWID desc limit 30000").fetchall()
+    con.close()
+    out = []
+    for t, b, me, d, hid in rows:
+        if not t and not b:
+            continue
+        low = None
+        if words:
+            raw = (t or "").lower() if t else None
+            if raw is not None and not all(w in raw for w in words):
+                continue
+        text = body_text(t, b).strip()
+        if not text:
+            continue
+        low = text.lower()
+        if words and not all(w in low for w in words):
+            continue
+        if want_addr and not ADDR.search(text):
+            continue
+        when = ((d / 1e9 if d and d > 1e11 else (d or 0)) + APPLE_EPOCH) * 1000
+        out.append({"from": "me" if me else by_handle.get(handle_key(hid or ""), hid or "someone"), "text": text[:320], "at": int(when)})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def find(who, about, by_handle, by_name):
+    who, about = (who or "").strip(), (about or "").strip()
+    want_addr = bool(re.search(r"address|live|house|home|location|directions|where", about, re.I))
+    words = [w for w in re.findall(r"[a-z0-9']+", about.lower()) if len(w) > 2 and w not in SKIP][:4]
+    out = {"ok": True, "contact": "", "addresses": [], "messages": []}
+    keys = []
+    if who:
+        found = find_person(who, by_handle, by_name)
+        if isinstance(found, str):
+            toks = who.lower().split()
+            loose = [n for n in by_name if all(t in n.split() for t in toks)]
+            if len(loose) > 1:
+                return {"ok": False, "error": "More than one contact matches " + who + ": " + ", ".join(sorted(x.title() for x in loose)[:4]) + ". Say the full name."}
+            if len(loose) == 1:
+                found = (loose[0].title(), by_name[loose[0]])
+        if not isinstance(found, str):
+            out["contact"], keys = found[0], found[1]
+        out["addresses"] = [{"name": n, "address": a} for n, a in cards(who)][:4]
+    if keys:
+        out["messages"] = search_texts(keys, [] if want_addr else words, want_addr, by_handle)
+    if who and not out["messages"] and not out["addresses"]:
+        names = [t for t in re.findall(r"[a-z']+", who.lower()) if len(t) > 2]
+        if names:
+            out["messages"] = search_texts([], names + ([] if want_addr else words), want_addr, by_handle)
+    elif not who and words:
+        out["messages"] = search_texts([], words, False, by_handle)
+    return out
+
+
 # ---------- Calls ----------
 
 def max_call():
@@ -345,6 +451,8 @@ def run():
                     data = {"ok": False, "error": found} if isinstance(found, str) else {"ok": True, "name": found[0], "messages": thread(found[1])}
                 elif job.get("kind") == "web":
                     data = page(job.get("url"))
+                elif job.get("kind") == "find":
+                    data = find(job.get("who"), job.get("text"), by_handle, by_name)
                 else:
                     data = {"ok": False, "error": "Unknown request."}
                 answers.append({"id": job.get("id"), "data": data})
