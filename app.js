@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "5.4";
+  var VERSION = "5.5";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -254,6 +254,7 @@
     return parts.join("");
   }
 
+  var speakSrc = "";
   function speak(text, done, opts) {
     done = done || function () {};
     opts = opts || {};
@@ -273,6 +274,9 @@
       done();
       flushPending();
     };
+    var src = opts.src || speakSrc || "auto";
+    speakSrc = "";
+    if (src !== "reply") { bbLine("SAID " + src + ": " + clip(text, 70)); }
     pauseWake();
     stopSound();
     speaking = true;
@@ -335,7 +339,9 @@
       fallBack("This month's free voice allowance is used up, so the iPad voice takes over until next month.");
       return;
     }
+    var askedAt = Date.now();
     synthRequest(text, gkey, gvoice, rate).then(function (b64) {
+      bbStat(bb.tts, Date.now() - askedAt);
       addUsage("chars", text.length);
       if (gen !== speakGen) { return; }
       var bin = window.atob(b64), bytes = new Uint8Array(bin.length);
@@ -406,6 +412,52 @@
   /* Location                                                            */
   /* ------------------------------------------------------------------ */
 
+  /* The drive recorder. It notes how the system behaved, so a drive can be reviewed afterwards from
+     facts: which microphone was in use, how long each step of a turn took, what was heard, and
+     every line spoken without being asked. It is filed in the hidden log with the drive. */
+  var bb = { env: { opens: 0, ended: 0, wakes: 0 }, lines: [], size: 0, t: null, fps: { n: 0, sum: 0, low: 999 }, gps: { n: 0, acc: 0, t0: 0, t1: 0 },
+             wake: { n: 0, sum: 0, max: 0 }, tts: { n: 0, sum: 0, max: 0 }, since: 0 };
+  function bbClock() { var d = new Date(); return ("0" + d.getHours()).slice(-2) + ":" + ("0" + d.getMinutes()).slice(-2) + ":" + ("0" + d.getSeconds()).slice(-2); }
+  function bbSec(ms) { return (Math.round(ms / 100) / 10) + "s"; }
+  function bbLine(text) {
+    if (!bb.since) { bb.since = Date.now(); }
+    text = bbClock() + " " + text;
+    bb.lines.push(text); bb.size += text.length + 1;
+    if (bb.size > 820) { bbFlush(); }
+  }
+  function bbTurn(how) { bb.t = { how: how, t0: Date.now() }; }
+  function bbMark(k, v) { if (bb.t) { bb.t[k] = v; } }
+  function bbEnd(res) {
+    var t = bb.t;
+    if (!t) { return; }
+    bb.t = null;
+    bbLine(t.how + " " + res + (t.end ? " end=" + t.end : "") + (t.cap ? " cap" + bbSec(t.cap) : "") + (t.stt ? " stt" + bbSec(t.stt) : "") +
+      (t.ai ? " ai" + bbSec(t.ai) : "") + (t.tools ? " [" + t.tools + "]" : "") + (t.heard ? " | H: " + t.heard : "") + (t.said ? " | S: " + t.said : ""));
+  }
+  function bbMic(got, ctx, ms) {
+    try {
+      var tr = got.getAudioTracks()[0], st = tr.getSettings ? tr.getSettings() : {};
+      bb.env.opens++;
+      bb.env.mic = String(tr.label || "?").slice(0, 28) + " " + (st.sampleRate || "?") + "/" + (ctx ? ctx.sampleRate : "?") + " ec=" + (st.echoCancellation === undefined ? "?" : st.echoCancellation ? 1 : 0) + " open" + bbSec(ms);
+    } catch (e) { /* the recorder never gets in the way */ }
+  }
+  function bbStat(o, v) { o.n++; o.sum += v; if (v > o.max) { o.max = v; } }
+  function bbFlush() {
+    if (!bb.lines.length) { return; }
+    var f = bb.fps, g = bb.gps, e = bb.env, secs = g.t1 > g.t0 ? (g.t1 - g.t0) / 1000 : 0;
+    var title = "Recorder v" + VERSION + " " + new Date(bb.since || Date.now()).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) +
+      " fps " + (f.n ? Math.round(f.sum / f.n) + "/" + f.low : "-") + (e.lite ? " lite " + e.lite : "") +
+      " gps " + (secs ? (Math.round(g.n / secs * 10) / 10) + "/s " + Math.round(g.acc / Math.max(1, g.n)) + "m" : "-") +
+      " wake " + (bb.wake.n ? Math.round(bb.wake.sum / bb.wake.n) + "/" + Math.round(bb.wake.max) + "ms x" + e.wakes : "-") +
+      " tts " + (bb.tts.n ? bbSec(bb.tts.sum / bb.tts.n) : "-");
+    var text = "mic " + (e.mic || "none") + " opens=" + e.opens + " dropped=" + e.ended, extra = "", i = 0;
+    for (; i < bb.lines.length && text.length + bb.lines[i].length + 1 <= 478; i++) { text += "\n" + bb.lines[i]; }
+    for (; i < bb.lines.length && extra.length + bb.lines[i].length + 1 <= 478; i++) { extra += (extra ? "\n" : "") + bb.lines[i]; }
+    bb.lines = bb.lines.slice(i); bb.size = bb.lines.join(" ").length; bb.since = 0;
+    bb.fps = { n: 0, sum: 0, low: 999 }; bb.gps = { n: 0, acc: 0, t0: 0, t1: 0 }; bb.wake = { n: 0, sum: 0, max: 0 }; bb.tts = { n: 0, sum: 0, max: 0 };
+    try { bbFile(title, text, extra); } catch (err) { /* same */ }
+  }
+
   var pos = { lat: null, lon: null, acc: null, speed: null, heading: null, at: 0 };
   var trip = { meters: 0, started: 0, lastLat: null, lastLon: null };
 
@@ -440,11 +492,13 @@
     if (speed !== null) { pos.speed = speed; }
     if (typeof c.heading === "number" && !isNaN(c.heading) && c.heading >= 0 && (speed === null || speed > 1.5)) { pos.heading = c.heading; }
 
+    if (rolling) { bb.gps.n++; bb.gps.acc += c.accuracy || 0; if (!bb.gps.t0) { bb.gps.t0 = now; } bb.gps.t1 = now; }
     gpsHealth();
     motion();
     reminderTick();
     followMap(false);
     navTick();
+    glideFix();
     calTick();
     calHere();
     weather.maybeRefresh();
@@ -581,9 +635,92 @@
 
   /* Keeps the map centred on the truck, nose up, zoomed out as speed rises. While the driver is
      looking around the map it is left alone, then it comes back by itself. */
+  /* The camera is redrawn every frame from a predicted position, the way a navigation app does it,
+     instead of jumping to each GPS fix once a second. On a route the truck is held to the road. */
+  var glide = { on: false, fix: null, lat: null, lon: null, head: null, zoom: null, last: 0, sent: null, frames: 0, secAt: 0, win: [], lite: 0, before: 0 };
+  function routePoint(along) {
+    var c = nav.cum, p = nav.path;
+    if (!c || !p || p.length < 2 || c.length !== p.length) { return null; }
+    along = Math.max(0, Math.min(c[c.length - 1], along));
+    var lo = 0, hi = c.length - 1;
+    while (hi - lo > 1) { var mid = (lo + hi) >> 1; if (c[mid] <= along) { lo = mid; } else { hi = mid; } }
+    var span = c[hi] - c[lo], t = span > 0 ? (along - c[lo]) / span : 0;
+    return { lat: p[lo].lat + (p[hi].lat - p[lo].lat) * t, lon: p[lo].lng + (p[hi].lng - p[lo].lng) * t,
+             head: span > 1 ? bearingTo(p[lo].lat, p[lo].lng, p[hi].lat, p[hi].lng) : null };
+  }
+  function glideFix() {
+    if (pos.lat === null || !window.requestAnimationFrame) { return; }
+    var f = { lat: pos.lat, lon: pos.lon, v: pos.speed === null ? 0 : pos.speed, head: pos.heading, at: performance.now(), along: null };
+    if (nav.active && nav.path && nav.cum && pos.acc !== null && pos.acc <= 40) {
+      var here = locateOnRoute();
+      if (here.off <= 30) { f.along = here.along; }
+    }
+    glide.fix = f;
+    if (map.obj && !map.free) { $("puck").removeAttribute("hidden"); }
+    if (!glide.on) { glide.on = true; window.requestAnimationFrame(glideFrame); }
+  }
+  function glideFrame(ts) {
+    window.requestAnimationFrame(glideFrame);
+    var dt = glide.last ? Math.min(0.1, Math.max(0.001, (ts - glide.last) / 1000)) : 0.016;
+    glide.last = ts;
+    glideCount(ts);
+    var f = glide.fix;
+    if (!f || !map.obj || map.free || typeof map.obj.moveCamera !== "function") { return; }
+    var age = Math.min(1.6, Math.max(0, (performance.now() - f.at) / 1000));
+    var v = f.v > 0.7 ? f.v : 0, tLat = f.lat, tLon = f.lon, tHead = f.head;
+    if (f.along !== null && nav.active) {
+      var rp = routePoint(f.along + v * age);
+      if (rp) { tLat = rp.lat; tLon = rp.lon; if (rp.head !== null && v) { tHead = rp.head; } }
+    } else if (v && f.head !== null) {
+      var d = v * age, r = f.head * Math.PI / 180;
+      tLat = f.lat + Math.cos(r) * d / 110540;
+      tLon = f.lon + Math.sin(r) * d / (Math.cos(f.lat * Math.PI / 180) * 111320);
+    }
+    if (glide.lat === null || Math.abs(tLat - glide.lat) > 0.003 || Math.abs(tLon - glide.lon) > 0.004) { glide.lat = tLat; glide.lon = tLon; }
+    else { var k = 1 - Math.exp(-dt / 0.22); glide.lat += (tLat - glide.lat) * k; glide.lon += (tLon - glide.lon) * k; }
+    if (tHead !== null && tHead !== undefined) {
+      if (glide.head === null) { glide.head = tHead; }
+      else if (v > 1.5) { var dh = ((tHead - glide.head + 540) % 360) - 180; glide.head = (glide.head + dh * (1 - Math.exp(-dt / 0.45)) + 360) % 360; }
+    }
+    var mph = f.v * 2.23694;
+    var zt = Math.max(4, Math.min(20, Math.max(14.5, Math.min(16.5, 16.5 - (mph - 25) / 20)) + (map.bias || 0)));
+    glide.zoom = glide.zoom === null ? zt : glide.zoom + (zt - glide.zoom) * (1 - Math.exp(-dt / 1.2));
+    var s0 = glide.sent;
+    if (s0 && Math.abs(s0.lat - glide.lat) < 4e-7 && Math.abs(s0.lon - glide.lon) < 5e-7 && Math.abs((s0.head || 0) - (glide.head || 0)) < 0.05 && Math.abs(s0.zoom - glide.zoom) < 0.002) { return; }
+    glide.sent = { lat: glide.lat, lon: glide.lon, head: glide.head, zoom: glide.zoom };
+    var cam = { center: { lat: glide.lat, lng: glide.lon }, zoom: glide.zoom, tilt: 45 };
+    if (glide.head !== null) { cam.heading = glide.head; }
+    try { map.obj.moveCamera(cam); } catch (e) { /* a dropped frame is fine */ }
+  }
+  /* Frames per second while driving, for the recorder. If the iPad cannot keep up, the color wash over
+     the map is lifted while moving, kept off only if that actually helps, and it returns when parked. */
+  function glideCount(ts) {
+    glide.frames++;
+    if (!glide.secAt) { glide.secAt = ts; glide.frames = 0; return; }
+    if (ts - glide.secAt < 1000) { return; }
+    var fps = Math.round(glide.frames * 1000 / (ts - glide.secAt));
+    glide.frames = 0; glide.secAt = ts;
+    if (!rolling || fps > 200) { glide.win = []; return; }
+    bb.fps.n++; bb.fps.sum += fps; if (fps < bb.fps.low) { bb.fps.low = fps; }
+    glide.win.push(fps);
+    if (glide.win.length < 8) { return; }
+    var avg = Math.round(glide.win.reduce(function (a, b) { return a + b; }, 0) / glide.win.length);
+    glide.win = [];
+    if (glide.lite === 0 && avg < 42) { glide.lite = 1; glide.before = avg; document.body.classList.add("lite"); }
+    else if (glide.lite === 1) {
+      if (avg >= glide.before + 6) { glide.lite = 2; } else { glide.lite = -1; document.body.classList.remove("lite"); }
+      bb.env.lite = glide.before + ">" + avg;
+    }
+  }
+
   function followMap(force) {
     if (!map.obj || pos.lat === null) { return; }
     if (map.free && !force) { truckPin(); return; }
+    if (glide.on && typeof map.obj.moveCamera === "function") {
+      if (!force) { return; }
+      glide.lat = pos.lat; glide.lon = pos.lon; glide.zoom = null; glide.sent = null;
+      if (pos.heading !== null) { glide.head = pos.heading; }
+    }
     var now = Date.now();
     if (!force && now - map.lastMove < 900) { return; }
     map.lastMove = now;
@@ -1181,6 +1318,7 @@
 
   function sayNav(line, urgent) {
     if (talkState !== "idle" || speaking) { if (urgent) { sayLater(line); } return; }
+    speakSrc = "nav";
     speak(line);
   }
 
@@ -2032,7 +2170,7 @@
   function calSay(line) {
     addMsg("ai", line);
     if (settings.alerts === "off") { return; }
-    if (talkState !== "idle" || speaking) { sayLater(line); } else { speak(line); }
+    if (talkState !== "idle" || speaking) { sayLater(line); } else { speakSrc = "alert"; speak(line); }
   }
 
   /* Works out when to leave for anything coming up with an address, and says so once in good time
@@ -2626,8 +2764,9 @@
     return [
       "You are Copilot, the voice assistant built into a dashboard mounted in a 2022 Toyota 4Runner. The person talking to you is driving" + (settings.name ? " and goes by " + settings.name : "") + ". You are a capable, thoughtful partner for the drive and for whatever they are thinking through, not a command menu.",
       "Your reply is read aloud by a speech synthesizer. Write plain spoken sentences only: no markdown, no lists, no symbols, no emoji, no URLs. Spell out anything a voice would stumble on.",
-      "Match the length to the question. Commands and quick facts get one or two sentences, answer first. When the driver wants to think something through, hold a real conversation: reason it out, give your view, and ask a follow-up when it moves things forward. Stay under about six sentences a turn so they can cut in.",
-      "This is a spoken conversation. When you need something from the driver, end your reply with one clear question: the microphone opens by itself after a reply that ends in a question. Do not end with a question when you need nothing.",
+      "Say less. The driver cannot interrupt you yet, so every extra word is time they cannot use. A command gets a confirmation of a few words, such as 'Routing to the gym, 14 minutes.' A question gets the answer in one short sentence, two at most. Do not repeat the request back, do not describe what you looked up or how, and do not add tips, caveats or offers nobody asked for.",
+      "Go longer only when the driver asks you to explain, compare or think something through, and stay under four sentences even then.",
+      "Ask a question only when you cannot act without the answer, and make it one short question at the end of the reply: the microphone opens by itself after a reply that ends in a question. Never end with 'anything else?' or a similar offer. If you are unsure what was said, say what you heard in a few words and ask, instead of guessing and acting.",
       "Work things out before asking. Use the tools, the calendar, the saved memory and the vehicle facts together. Example: 'I have half a tank and need gas in about 50 miles' means work out the range from the tank size and mileage in memory, then call find_places for gas with from_miles and within_miles set to the right stretch of the route, and offer the cheapest sensible one.",
       "You also keep the truck's books: fuel counts range by miles driven, parked_spot remembers where the truck is, vehicle_log tracks the odometer and service, optimize_stops orders errands, send_eta emails an arrival time, and arrival_weather checks the destination. Drives are logged by themselves.",
       "The driver's Mac is your hands for iMessage and the web. read_texts shows a conversation, send_text sends one after a read-back and a spoken yes, and open_page opens a web page in the panel. Each takes a few seconds. If the Mac does not answer, say so plainly.",
@@ -3003,6 +3142,9 @@
     if (!text) { setTalk("idle"); return; }
     addMsg("me", text);
     turnNo++; lastHeard = text;
+    if (!bb.t) { bbTurn("typed"); }
+    bbMark("heard", clip(text, 80));
+    var askedAt = Date.now(), toolsUsed = [];
 
     if (!settings.key) {
       setTalk("idle");
@@ -3029,6 +3171,7 @@
         if (res.stop_reason === "tool_use" && uses.length && rounds < 8) {
           rounds++;
           working.push({ role: "assistant", content: blocks });
+          uses.forEach(function (u) { toolsUsed.push(u.name); });
           return Promise.all(uses.map(function (u) {
             return runTool(u.name, u.input)
               .catch(function (e) { return "That failed: " + clip(e && e.message, 140); })
@@ -3045,6 +3188,7 @@
     step().then(function (said) {
       chip("chip-ai", "good");
       said = said || "Done.";
+      bbMark("ai", Date.now() - askedAt); bbMark("tools", toolsUsed.join(",")); bbMark("said", clip(said, 70)); bbEnd("ok");
       history.push({ role: "user", content: text });
       history.push({ role: "assistant", content: said });
       history = history.slice(-24);
@@ -3053,8 +3197,9 @@
       addMsg("ai", said);
       setTalk("speaking");
       /* A reply that ends in a question gets the microphone back without a tap. */
-      speak(said, function () { if (/\?["')\s]*$/.test(said)) { autoListen(); } });
+      speak(said, function () { if (/\?["')\s]*$/.test(said)) { autoListen(); } }, { src: "reply" });
     }).catch(function (e) {
+      bbMark("ai", Date.now() - askedAt); bbEnd("ai-fail " + (e && e.status || "net"));
       chip("chip-ai", "bad");
       setTalk("idle");
       var msg;
@@ -3092,6 +3237,7 @@
     setTimeout(function () {
       if (!pendingSay || talkState !== "idle" || speaking) { return; }
       var line = pendingSay; pendingSay = "";
+      speakSrc = "held";
       speak(line);
     }, 1200);
   }
@@ -3171,12 +3317,23 @@
     return window.btoa(bin);
   }
 
+  /* The names the driver actually uses, so the transcriber leans toward them. */
+  function sttHints() {
+    var seen = {}, out = [];
+    var add = function (w) { w = String(w || "").replace(/\s+/g, " ").trim().slice(0, 60); var k = w.toLowerCase(); if (w.length > 1 && !seen[k]) { seen[k] = 1; out.push(w); } };
+    ["Jarvis", "Hey Jarvis", "Copilot"].forEach(add);
+    mem.places.forEach(function (r) { add(r.name); });
+    mem.people.forEach(function (r) { add(r.name); add(String(r.name).split(" ")[0]); });
+    mem.routines.forEach(function (r) { add(r.name); });
+    if (nav.active) { nav.stops.forEach(function (st) { try { add(stopLabel(st)); } catch (e) { /* ignore */ } }); }
+    return out.length ? [{ phrases: out.slice(0, 120), boost: 12 }] : [];
+  }
   function transcribe(pcm) {
     return fetch("https://speech.googleapis.com/v1/speech:recognize?key=" + encodeURIComponent(settings.gkey), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        config: { encoding: "LINEAR16", sampleRateHertz: 16000, languageCode: "en-US", enableAutomaticPunctuation: true },
+        config: { encoding: "LINEAR16", sampleRateHertz: 16000, languageCode: "en-US", enableAutomaticPunctuation: true, speechContexts: sttHints() },
         audio: { content: pcmToBase64(pcm) }
       })
     }).then(function (r) {
@@ -3197,6 +3354,8 @@
     var quiet = quietListen;
     quietListen = false;
     var draft = addMsg("me", quiet ? "Listening, go ahead" : "Listening");
+    var micAt = Date.now();
+    bbTurn(quiet ? "auto" : "tap");
 
     function cleanup() {
       recorder.stop = null;
@@ -3212,7 +3371,9 @@
       done = true;
       var rate = ctx ? ctx.sampleRate : 48000;
       cleanup();
+      bbMark("end", reason); bbMark("cap", Date.now() - micAt);
       if (reason === "silent" || !speechAt || !total) {
+        bbEnd("silent");
         setTalk("idle");
         resumeWake();
         if (!quiet) { addMsg("note", "I did not hear anything. Tap Talk and try again."); }
@@ -3221,8 +3382,11 @@
       setTalk("thinking");
       var pcm = toPcm16(chunks, total, rate);
       addUsage("stt", Math.ceil(pcm.length / 16000));
+      var sttAt = Date.now();
       transcribe(pcm).then(function (text) {
+        bbMark("stt", Date.now() - sttAt);
         if (!text) {
+          bbEnd("no-words");
           setTalk("idle");
           resumeWake();
           addMsg("note", "I could not make out the words. Tap Talk and try again.");
@@ -3230,6 +3394,7 @@
         }
         ask(text);
       }).catch(function (e) {
+        bbEnd("stt-fail");
         setTalk("idle");
         resumeWake();
         addMsg("note", "Listening failed: " + clip(e && e.message, 160));
@@ -3240,6 +3405,7 @@
       if (done) { return; }
       done = true;
       cleanup();
+      bbEnd("mic-fail");
       setTalk("idle");
       resumeWake();
       var denied = e && (e.name === "NotAllowedError" || e.name === "SecurityError");
@@ -3254,6 +3420,7 @@
       if (done) { got.getTracks().forEach(function (t) { t.stop(); }); return; }
       stream = got;
       ctx = earContext() || new AC();
+      bbMic(got, ctx, Date.now() - micAt);
       /* If no sound arrives at all, give up cleanly instead of sitting on Listening. */
       window.setTimeout(function () { if (!done && !startedAt) { fail(new Error("no sound came from the microphone")); } }, 4000);
       window.setTimeout(function () { if (!done) { finish(speechAt ? "limit" : "silent"); } }, 26000);
@@ -3368,8 +3535,10 @@
   function earStart() {
     if (ear.on || ear.starting || !useEar() || !started || talkState !== "idle" || document.visibilityState !== "visible") { return; }
     ear.starting = true;
+    var earAt = Date.now();
     loadWake().then(function () {
       if (!ear.starting) { return null; }
+      earAt = Date.now();
       return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 } });
     }).then(function (got) {
       if (!got) { return; }
@@ -3380,6 +3549,7 @@
         return;
       }
       ear.stream = got;
+      bbMic(got, ctx, Date.now() - earAt);
       var begin = function () {
         if (!ear.starting) { got.getTracks().forEach(function (t) { t.stop(); }); return; }
         ear.source = ctx.createMediaStreamSource(got);
@@ -3392,7 +3562,7 @@
         ear.source.connect(ear.node);
         ear.node.connect(ctx.destination);
         got.getTracks().forEach(function (t) {
-          t.onended = function () { if (ear.stream === got) { earStop(); setTimeout(resumeWake, 1500); } };
+          t.onended = function () { if (ear.stream === got) { bb.env.ended++; bbLine("MIC dropped by the iPad"); earStop(); setTimeout(resumeWake, 1500); } };
         });
         ear.starting = false;
         ear.on = true;
@@ -3458,13 +3628,16 @@
   function earPump() {
     if (ear.busy || !ear.queue.length || !window.CopilotWake) { return; }
     ear.busy = true;
+    var fedAt = performance.now();
     window.CopilotWake.feed(ear.queue.shift()).then(function (score) {
       ear.busy = false;
+      bbStat(bb.wake, performance.now() - fedAt);
       var now = Date.now();
       if (score >= WAKE_SCORE && ear.on && !ear.cap && talkState === "idle" && !speaking &&
           ear.idleSince && now - ear.idleSince > 700 && now > ear.cool) {
         ear.cool = now + 2500;
         ear.queue = [];
+        bb.env.wakes++;
         earBegin("wake");
         return;
       }
@@ -3491,6 +3664,7 @@
     }
     hush();
     setTalk("listening");
+    bbTurn(mode);
     ear.cap = {
       voice: mode !== "tap", chunks: mode === "wake" ? ear.recent.slice(-3) : [],
       startedAt: Date.now(), speechAt: 0, lastLoud: 0,
@@ -3517,9 +3691,13 @@
     ear.cool = Date.now() + 1500;
     if (window.CopilotWake) { window.CopilotWake.reset(); }
     if (c.draft && c.draft.parentNode) { c.draft.parentNode.removeChild(c.draft); }
+    bbMark("end", reason); bbMark("cap", Date.now() - c.startedAt);
+    var woke = bb.t && bb.t.how === "wake";
     if (reason === "silent" || !c.speechAt) {
+      bbEnd("silent");
       setTalk("idle");
       if (!c.voice) { addMsg("note", "I did not hear anything. Tap Talk and try again."); }
+      else if (woke) { caption("note", "I heard \"Jarvis\" but no request. Say it again."); }
       return;
     }
     setTalk("thinking");
@@ -3528,15 +3706,20 @@
       for (var j = 0; j < 1280; j++) { pcm[i * 1280 + j] = Math.max(-32768, Math.min(32767, Math.round(c.chunks[i][j]))); }
     }
     addUsage("stt", Math.ceil(pcm.length / 16000));
+    var sttAt = Date.now();
     transcribe(pcm).then(function (text) {
+      bbMark("stt", Date.now() - sttAt);
       text = String(text || "").replace(/^\s*(?:hey[\s,]+)?jarvis[\s,.!?]*/i, "").trim();
       if (!text) {
+        bbEnd("no-words");
         setTalk("idle");
         if (!c.voice) { addMsg("note", "I could not make out the words. Tap Talk and try again."); }
+        else if (woke) { caption("note", "I could not make out the words. Say it again."); }
         return;
       }
       ask(text.charAt(0).toUpperCase() + text.slice(1));
     }).catch(function (e) {
+      bbEnd("stt-fail");
       setTalk("idle");
       addMsg("note", "Listening failed: " + clip(e && e.message, 160));
     });
@@ -3762,13 +3945,21 @@
     drive.unsent = drive.unsent.slice(-20);
     driveSave();
     tripFlush();
+    bbFlush();
+  }
+  function bbFile(title, text, extra) {
+    if (!calOn()) { return; }
+    drive.unsent.push({ k: "talk", t: title, d: text, x: extra, tried: 0 });
+    drive.unsent = drive.unsent.slice(-20);
+    driveSave();
+    tripFlush();
   }
   function ymd(ms) { var d = new Date(ms); return d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2); }
   /* Drives wait here until the sheet has them, so no signal in a garage does not lose one. */
   function tripFlush() {
     if (flushing || !drive.unsent.length || !calOn()) { return; }
     var it = drive.unsent[0];
-    if (it.tried && it.tried < bootAt) {   /* sent as the iPad was closing: see whether it landed before sending again */
+    if (it.tried && it.tried < bootAt && !it.k) {   /* sent as the iPad was closing: see whether it landed before sending again */
       if (mem.at < bootAt) { return; }
       var day = ymd(it.tried), name = clip(it.t, 80);
       if (mem.trips.some(function (r) { return r.name === name && r.detail === it.d && String(r.when).slice(0, 10) === day; })) {
@@ -3776,7 +3967,7 @@
       }
     }
     flushing = true; it.tried = Date.now(); driveSave();
-    logSave("trip", it.t, it.d, it.x).then(function () {
+    logSave(it.k || "trip", it.t, it.d, it.x).then(function () {
       drive.unsent = drive.unsent.filter(function (x) { return x !== it; }); driveSave();
       flushing = false; tripFlush();
     }, function () { flushing = false; });
@@ -3794,6 +3985,7 @@
   document.addEventListener("visibilitychange", function () {
     try {
       if (document.visibilityState !== "hidden") { tripSweep(); return; }
+      bbFlush();
       var o = drive.open, now = Date.now();
       if (!o) { return; }
       var mph = pos.speed === null ? 0 : pos.speed * 2.23694;

@@ -9,7 +9,7 @@ No keys, sign-ins, or personal data are stored in this repository. The API key i
 
 ## Screen
 
-The map fills the screen. A strip along the top and one along the bottom carry the time, weather, next event, speed and the buttons. Parked, cards for weather, calendar and the truck sit on the left; once moving they tuck away. Places, stops, the day, the conversation and settings open in a panel on the right, which leaves the turn card and the route in view. The look is cyan by day and dim amber at night, switched by the sun, the button in the top strip, or by voice.
+The map fills the screen. A strip along the top and one along the bottom carry the time, weather, next event, speed and the buttons. Parked, cards for weather, calendar and the truck sit on the left; once moving they tuck away. Places, stops, the day, the conversation and settings open in a panel on the right, which leaves the turn card and the route in view. The look is cyan by day and dim amber at night, switched by the sun, the button in the top strip, or by voice. While following the truck, the camera is redrawn every frame from a position predicted between GPS fixes, and on a route the truck is held to the road. If the iPad drops frames, the color wash lifts while moving and returns when parked.
 
 Fonts in `fonts/` are Barlow and Chakra Petch, under the SIL Open Font License. See `fonts/NOTICE.md`.
 
@@ -19,7 +19,7 @@ Three minutes before anything on today's calendar, Copilot gives a heads-up and 
 
 ## The truck's books
 
-A drive is logged by itself once the truck has sat for five minutes, the route's destination is reached, or the iPad is closed after parking. Shorter stops stay inside the same drive, the drive in progress is saved as it goes, and a finished drive waits on the iPad until the sheet has it. Copilot also remembers the parked spot, counts fuel range and the odometer by miles driven, warns of Chicago speed and red-light cameras from the city's public lists, and learns how long regular drives usually take. A small relay on the Mac (`relay/relay.py`, standard library only) reports texts from people in the People tab and finished calls, and carries out three requests from Copilot: read a conversation, send a text after a spoken yes, and fetch a web page for the side panel. It pairs itself with a key it makes up, and that key can only add to the feed and answer requests.
+A drive is logged by itself once the truck has sat for five minutes, the route's destination is reached, or the iPad is closed after parking. Shorter stops stay inside the same drive, the drive in progress is saved as it goes, and a finished drive waits on the iPad until the sheet has it. Copilot also remembers the parked spot, counts fuel range and the odometer by miles driven, warns of Chicago speed and red-light cameras from the city's public lists, and learns how long regular drives usually take. A drive recorder files how the system behaved in the hidden log (type `talk`): the microphone in use, frame rate, how long each step of a turn took, what was heard, and each line spoken without being asked. A small relay on the Mac (`relay/relay.py`, standard library only) reports texts from people in the People tab and finished calls, and carries out three requests from Copilot: read a conversation, send a text after a spoken yes, and fetch a web page for the side panel. It pairs itself with a key it makes up, and that key can only add to the feed and answer requests.
 
 ## Wake word
 

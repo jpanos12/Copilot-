@@ -58,6 +58,10 @@ body.panel-open .map-wrap { right: var(--panel-w); }
 .map { position: absolute; inset: 0; }
 /* One hue over Google's dark map: street names and places stay, in our color. */
 .map-tint { position: absolute; inset: 0; background: var(--tint); mix-blend-mode: color; opacity: 0.6; pointer-events: none; }
+/* Day needs no dimming, so no filter pass at all. If the iPad drops frames on the road, the wash lifts while moving. */
+body[data-theme="day"] .map-wrap { filter: none; }
+body.lite.moving .map-wrap { filter: none; }
+body.lite.moving .map-tint { display: none; }
 .puck { position: absolute; left: 50%; top: 50%; width: 56px; height: 56px; margin: -28px 0 0 -28px; pointer-events: none; filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.7)); }
 .puck-halo { fill: var(--ground); stroke: var(--text); stroke-width: 2; }
 .puck-arrow { fill: var(--text); }
