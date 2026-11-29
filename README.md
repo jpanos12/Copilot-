@@ -19,7 +19,7 @@ Three minutes before anything on today's calendar, Copilot gives a heads-up and 
 
 ## The truck's books
 
-Drives are logged by themselves when the truck parks. Copilot also remembers the parked spot, counts fuel range and the odometer by miles driven, warns of Chicago speed and red-light cameras from the city's public lists, and learns how long regular drives usually take. A small relay on the Mac (`relay/relay.py`, standard library only) reports texts from people in the People tab and finished calls, and carries out three requests from Copilot: read a conversation, send a text after a spoken yes, and fetch a web page for the side panel. It pairs itself with a key it makes up, and that key can only add to the feed and answer requests.
+A drive is logged by itself once the truck has sat for five minutes, the route's destination is reached, or the iPad is closed after parking. Shorter stops stay inside the same drive, the drive in progress is saved as it goes, and a finished drive waits on the iPad until the sheet has it. Copilot also remembers the parked spot, counts fuel range and the odometer by miles driven, warns of Chicago speed and red-light cameras from the city's public lists, and learns how long regular drives usually take. A small relay on the Mac (`relay/relay.py`, standard library only) reports texts from people in the People tab and finished calls, and carries out three requests from Copilot: read a conversation, send a text after a spoken yes, and fetch a web page for the side panel. It pairs itself with a key it makes up, and that key can only add to the feed and answer requests.
 
 ## Wake word
 

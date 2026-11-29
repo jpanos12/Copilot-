@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "5.3";
+  var VERSION = "5.4";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -1599,6 +1599,7 @@
       method: "POST",
       headers: { "content-type": "text/plain;charset=utf-8" },
       redirect: "follow",
+      keepalive: document.visibilityState === "hidden",
       body: JSON.stringify(payload)
     }).then(function (r) {
       return r.text().then(function (t) {
@@ -2105,7 +2106,7 @@
   /* ------------------------------------------------------------------ */
 
   var MEM_TABS = { place: "places", person: "people", note: "notes", vehicle: "vehicle" };
-  var mem = { places: [], people: [], notes: [], vehicle: [], reminders: [], routines: [], at: 0, on: false };
+  var mem = { places: [], people: [], notes: [], vehicle: [], reminders: [], routines: [], trips: [], at: 0, on: false };
 
   function memLoad() {
     if (!calOn()) { return Promise.resolve(); }
@@ -2113,8 +2114,9 @@
       ["places", "people", "notes", "vehicle"].forEach(function (t) {
         mem[t] = ((j.tabs && j.tabs[t]) || []).map(function (r) {
           return { name: clip(r[0], 80), detail: clip(r[1], 240), notes: clip(r[2], 240), type: String(r[3] || ""), when: String(r[4] || "") };
-        }).filter(function (r) { return r.name; });
+        }).filter(function (r) { return r.name && !/copilot1:/.test(r.name + r.detail + r.notes); });
       });
+      mem.trips = mem.notes.filter(function (r) { return r.type === "trip"; });
       /* The Notes tab is the log for everything captured. Open reminders are held apart, and
          drives and other bookkeeping stay out of the conversation. */
       var fired = {};
@@ -3693,8 +3695,11 @@
 
   var drive = store.get("copilot.drive", null) || {};
   if (!Array.isArray(drive.trips)) { drive.trips = []; }
-  var seg = { on: false, m0: 0, at: 0, dest: "" }, lastMeters = null, unsaved = 0, commute = null;
-  function driveSave() { unsaved = 0; store.set("copilot.drive", drive); }
+  if (!Array.isArray(drive.unsent)) { drive.unsent = []; }
+  var lastMeters = null, unsaved = 0, savedAt = 0, commute = null, bootAt = Date.now(), flushing = false;
+  /* A stop shorter than this is part of the same drive: a long light, a train, a quick pickup. */
+  var MERGE_MS = (Number(drive.mergeMin) > 0 ? Number(drive.mergeMin) : 5) * 60000;
+  function driveSave() { unsaved = 0; savedAt = Date.now(); store.set("copilot.drive", drive); }
   function vehicleNumber(re, fallback) {
     var row = mem.vehicle.filter(function (r) { return re.test(r.name); })[0];
     var m = row && String(row.detail).replace(/,/g, "").match(/(\d+(?:\.\d+)?)/);
@@ -3705,17 +3710,23 @@
     return Math.round(vehicleNumber(/tank/i, 23) * vehicleNumber(/economy|mpg/i, 17) - drive.fuelMiles);
   }
   function driveTick(mph, now) {
+    if (drive.open && !drive.open.end && now - (drive.open.last || drive.open.at) >= MERGE_MS) { tripSweep(); }   /* left over from before the app was closed */
+    if (mph >= 6) { tripMoving(now); }
+    var o = drive.open;
     if (lastMeters !== null) {
       var d = trip.meters - lastMeters;
       if (d > 0 && d < 5000) {
         var mi = d / 1609.344;
         if (typeof drive.fuelMiles === "number") { drive.fuelMiles += mi; }
         if (typeof drive.odo === "number") { drive.odo += mi; }
+        if (o && !o.end) { o.m += mi; }
         unsaved += d;
-        if (unsaved > 800) { driveSave(); }
       }
     }
     lastMeters = trip.meters;
+    if (o && !o.end) { o.last = now; if (pos.lat !== null) { o.lat = pos.lat; o.lon = pos.lon; } }
+    /* The drive in progress is written down as it goes, so closing the iPad never loses it. */
+    if (unsaved > 800 || (o && !o.end && now - savedAt > 15000)) { driveSave(); }
     if (!camTried) { camTried = true; camLoad(); }
     var left = fuelRange();
     if (left !== null && left < 60 && !drive.fuelWarned && started) {
@@ -3724,19 +3735,84 @@
     }
     camTick(mph, now);
   }
-  /* Pulling away starts a drive; half a minute stopped ends it, files it, and remembers the spot. */
-  function driveEdge(moving) {
-    if (moving) { seg = { on: true, m0: trip.meters, at: Date.now(), dest: "" }; return; }
-    if (!seg.on) { return; }
-    seg.on = false;
-    var miles = (trip.meters - seg.m0) / 1609.344, mins = Math.max(1, Math.round((Date.now() - seg.at) / 60000));
-    if (pos.lat !== null) { drive.parked = { lat: pos.lat, lon: pos.lon, at: Date.now(), note: "" }; }
+
+  /* One drive is kept open from pulling away until the truck has sat for five minutes, the route's
+     destination is reached, or the iPad is closed after parking. Short stops stay inside it. */
+  function tripMoving(now) {
+    var o = drive.open;
+    if (o && !(o.dest && o.end) && now - (o.end || o.last || o.at) < MERGE_MS) { o.end = 0; return; }
+    if (o) { drive.open = null; tripDone(o); }
+    drive.open = { at: now, m: 0, end: 0, last: now, dest: "", destAddr: "" };
     driveSave();
-    if (miles >= 0.3 && calOn()) {
-      var where = seg.dest || (weather.point && weather.point.place) || "";
-      var why = cal.events.filter(function (e) { return seg.dest && e.location && sameDest(seg.destAddr || "", e.location) && sameDay(e.start, Date.now()); })[0];
-      logSave("trip", "Drive" + (seg.dest ? " to " + seg.dest : where ? " in " + where : ""), miles.toFixed(1) + " mi, " + mins + " min", why ? "For " + why.title : "").catch(function () { /* next time */ });
+  }
+  function tripStop(o, when) {
+    o.end = Math.max(o.at, when || Date.now());
+    o.where = (weather.point && weather.point.place) || "";
+  }
+  function tripDone(o) {
+    var end = o.end || o.last || o.at, miles = o.m || 0;
+    if (miles < 0.3 || !calOn()) { driveSave(); return; }
+    var mins = Math.max(1, Math.round((end - o.at) / 60000)), why = null;
+    try { why = cal.events.filter(function (e) { return o.dest && e.location && sameDest(o.destAddr || "", e.location) && sameDay(e.start, end); })[0]; } catch (err) { why = null; }
+    var extra = why ? "For " + why.title : "";
+    if (Date.now() - end > 15 * 60000) {   /* filed late, for example the next morning: keep the real time */
+      extra += (extra ? ". " : "") + "Ended " + fmtClock(end) + (sameDay(end, Date.now()) ? "" : " " + new Date(end).toLocaleDateString("en-US", { month: "short", day: "numeric" }));
     }
+    drive.unsent.push({ t: "Drive" + (o.dest ? " to " + o.dest : o.where ? " in " + o.where : ""), d: miles.toFixed(1) + " mi, " + mins + " min", x: extra, tried: 0 });
+    drive.unsent = drive.unsent.slice(-20);
+    driveSave();
+    tripFlush();
+  }
+  function ymd(ms) { var d = new Date(ms); return d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2); }
+  /* Drives wait here until the sheet has them, so no signal in a garage does not lose one. */
+  function tripFlush() {
+    if (flushing || !drive.unsent.length || !calOn()) { return; }
+    var it = drive.unsent[0];
+    if (it.tried && it.tried < bootAt) {   /* sent as the iPad was closing: see whether it landed before sending again */
+      if (mem.at < bootAt) { return; }
+      var day = ymd(it.tried), name = clip(it.t, 80);
+      if (mem.trips.some(function (r) { return r.name === name && r.detail === it.d && String(r.when).slice(0, 10) === day; })) {
+        drive.unsent.shift(); driveSave(); tripFlush(); return;
+      }
+    }
+    flushing = true; it.tried = Date.now(); driveSave();
+    logSave("trip", it.t, it.d, it.x).then(function () {
+      drive.unsent = drive.unsent.filter(function (x) { return x !== it; }); driveSave();
+      flushing = false; tripFlush();
+    }, function () { flushing = false; });
+  }
+  function tripSweep() {
+    var o = drive.open, now = Date.now();
+    if (o && !o.end && now - (o.last || o.at) >= MERGE_MS) {   /* the app was closed in the middle of a drive */
+      o.end = o.last || o.at;
+      if (typeof o.lat === "number" && (!drive.parked || drive.parked.at < o.end)) { drive.parked = { lat: o.lat, lon: o.lon, at: o.end, note: "" }; }
+    }
+    if (o && o.end && (o.dest || now - o.end >= MERGE_MS)) { drive.open = null; tripDone(o); }
+    tripFlush();
+  }
+  setInterval(function () { try { tripSweep(); } catch (err) { /* bookkeeping never gets in the way of driving */ } }, 30000);
+  document.addEventListener("visibilitychange", function () {
+    try {
+      if (document.visibilityState !== "hidden") { tripSweep(); return; }
+      var o = drive.open, now = Date.now();
+      if (!o) { return; }
+      var mph = pos.speed === null ? 0 : pos.speed * 2.23694;
+      if (!o.end && mph < 2 && slowSince) {
+        tripStop(o, slowSince);
+        if (pos.lat !== null) { drive.parked = { lat: pos.lat, lon: pos.lon, at: now, note: "" }; }
+      }
+      /* Closing the iPad once the truck has been still for half a minute files the drive right then. */
+      if (o.end && now - o.end >= PARK_AFTER_MS) { drive.open = null; tripDone(o); }
+      driveSave();
+    } catch (err) { /* same */ }
+  });
+  /* Half a minute stopped: remember the spot. The drive itself stays open in case this is only a pause. */
+  function driveEdge(moving) {
+    if (moving) { return; }
+    var o = drive.open, now = Date.now();
+    if (pos.lat !== null) { drive.parked = { lat: pos.lat, lon: pos.lon, at: now, note: "" }; }
+    if (o && !o.end) { tripStop(o, slowSince || now); }
+    driveSave();
     winterCheck();
   }
   function routeBegan() {
@@ -3751,7 +3827,7 @@
     arrivalWeather(false);
   }
   function routeArrived(label) {
-    seg.dest = label; seg.destAddr = nav.dest;
+    if (drive.open) { drive.open.dest = label; drive.open.destAddr = nav.dest; driveSave(); }
     if (commute) {
       var mins = Math.round((Date.now() - commute.at) / 60000);
       if (mins >= 3 && mins <= 240) { drive.trips.push({ k: commute.key, d: mins }); drive.trips = drive.trips.slice(-300); driveSave(); }
