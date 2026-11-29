@@ -150,8 +150,9 @@ function handle_(req) {
       var sh = book.getSheetByName(MEMORY_TABS[key][0]);
       var last = sh ? sh.getLastRow() : 0;
       var from = last > 1 ? Math.max(2, last - MAX_MEMORY_ROWS + 1) : 2;
+      /* Recorder rows are for reviewing a drive, not for the assistant's memory. */
       tabs[key] = last > 1 ? sh.getRange(from, 1, last - from + 1, key === "notes" ? 5 : 3).getDisplayValues()
-        .filter(function (r) { return String(r[0]).trim() !== ""; }) : [];
+        .filter(function (r) { return String(r[0]).trim() !== "" && !(key === "notes" && r[3] === "talk"); }) : [];
     });
     return { ok: true, tabs: tabs, url: book.getUrl() };
   }
@@ -236,7 +237,11 @@ function handle_(req) {
     var ppl = memoryBook_().getSheetByName(MEMORY_TABS.people[0]), lastP = ppl.getLastRow();
     var known = lastP > 1 && ppl.getRange(2, 1, lastP - 1, 3).getDisplayValues().some(function (r) { return r.join(" ").toLowerCase().indexOf(addr) !== -1; });
     if (!known) { return { ok: false, error: "That address is not in the People tab." }; }
-    GmailApp.sendEmail(addr, String(req.subject || "A note from the road").slice(0, 120), note.slice(0, 1000));
+    var subj = String(req.subject || "A note from the road").slice(0, 120), opts = {};
+    var rws = (Array.isArray(req.rows) ? req.rows : []).slice(0, 8).filter(function (r) { return Array.isArray(r) && r.length === 2; })
+      .map(function (r) { return [String(r[0]).slice(0, 40), String(r[1]).slice(0, 200)]; });
+    if (rws.length) { opts.htmlBody = mailHtml_(subj, note.slice(0, 1000), rws, null, String(req.footer || "").slice(0, 160)); }
+    GmailApp.sendEmail(addr, subj, note.slice(0, 1000) + (rws.length ? "\n\n" + rws.map(function (r) { return r[0] + ": " + r[1]; }).join("\n") : ""), opts);
     return { ok: true };
   }
   if (req.action === "rsvp") {
@@ -289,7 +294,7 @@ function handle_(req) {
     var me = Session.getEffectiveUser().getEmail().toLowerCase();
     var to2 = guests_(ev2).map(function (g) { return g.email; }).filter(function (a) { return a.toLowerCase() !== me; });
     if (!to2.length) { return { ok: false, error: "That event has no other guests to tell." }; }
-    GmailApp.sendEmail(to2.slice(0, 20).join(","), ev2.getTitle() || "Our meeting", msg.slice(0, 2000));
+    GmailApp.sendEmail(to2.slice(0, 20).join(","), ev2.getTitle() || "Our meeting", msg.slice(0, 2000), { htmlBody: mailHtml_(ev2.getTitle() || "Our meeting", msg.slice(0, 2000), null, null, "") });
     return { ok: true, told: to2.length };
   }
   if (req.action === "brief") {
@@ -491,24 +496,68 @@ function listMail_() {
 
 /* ---------- The evening email: everything captured today ---------- */
 
+/* One clean layout for every email Copilot sends. Plain tables and inline styles, so it reads the same in any mail app. */
+function esc_(v) { return String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
+function mailHtml_(title, intro, rows, sections, footer) {
+  var h = '<div style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif;max-width:560px;margin:0 auto;font-size:15px;line-height:1.5">';
+  h += '<h1 style="font-size:20px;font-weight:600;margin:0 0 12px">' + esc_(title) + '</h1>';
+  if (intro) { h += '<p style="margin:0 0 14px">' + esc_(intro) + '</p>'; }
+  if (rows && rows.length) {
+    h += '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin:0 0 16px">' + rows.map(function (r) {
+      return '<tr><td style="padding:7px 12px 7px 0;color:#6b6b6b;width:34%;vertical-align:top;border-bottom:1px solid #e6e6e6">' + esc_(r[0]) +
+        '</td><td style="padding:7px 0;vertical-align:top;border-bottom:1px solid #e6e6e6">' + esc_(r[1]) + '</td></tr>';
+    }).join("") + '</table>';
+  }
+  (sections || []).forEach(function (sec) {
+    h += '<h2 style="font-size:15px;font-weight:600;margin:18px 0 6px">' + esc_(sec.name) + '</h2><ul style="margin:0;padding-left:20px">' + sec.items.map(function (it) {
+      return '<li style="margin:0 0 7px">' + esc_(it.main) + (it.sub ? '<br><span style="color:#6b6b6b">' + esc_(it.sub) + '</span>' : '') + '</li>';
+    }).join("") + '</ul>';
+  });
+  if (footer) { h += '<p style="margin:18px 0 0;padding-top:10px;border-top:1px solid #e6e6e6;color:#8a8a8a;font-size:13px">' + esc_(footer) + '</p>'; }
+  return h + '</div>';
+}
+
 function digest() {
   if (props_().getProperty("NOTIFY_TO") === "off") { return; }
   var sh = logSheet_(), last = sh.getLastRow();
   if (last < 2) { return; }
-  var today = stamp_(new Date()).slice(0, 10);
-  var names = { call: "Calls", task: "To do", note: "Notes", reminder: "Reminders still open", trip: "Drives", parking: "Parked" };
-  var groups = {};
+  var now = new Date(), today = stamp_(now).slice(0, 10);
+  var names = { trip: "Drives", call: "Calls", task: "To do", note: "Notes", reminder: "Reminders still open", parking: "Parked" };
+  var groups = {}, tot = { mi: 0, min: 0, gal: 0, n: 0 };
   sh.getRange(2, 1, last - 1, 5).getDisplayValues().forEach(function (r) {
     var open = r[3] === "reminder";
     if (!names[r[3]] || (!open && String(r[4]).slice(0, 10) !== today)) { return; }
-    (groups[r[3]] = groups[r[3]] || []).push("- " + r[0] + (r[1] ? ": " + r[1] : "") + (r[2] ? " (" + r[2] + ")" : ""));
+    var item = { main: r[0] + (r[1] ? (r[3] === "trip" ? " · " : ": ") + r[1] : ""), sub: r[2] };
+    if (r[3] === "trip") {
+      var m = String(r[1]).match(/([\d.]+)\s*mi,\s*(\d+)\s*min/), g = String(r[2]).match(/About ([\d.]+) gal/);
+      if (m) { tot.mi += Number(m[1]); tot.min += Number(m[2]); tot.n++; }
+      if (g) { tot.gal += Number(g[1]); }
+    }
+    (groups[r[3]] = groups[r[3]] || []).push(item);
   });
-  var body = Object.keys(names).filter(function (k) { return groups[k]; }).map(function (k) {
-    return names[k] + "\n" + groups[k].join("\n");
-  }).join("\n\n");
-  if (!body) { return; }
+  var sections = Object.keys(names).filter(function (k) { return groups[k]; }).map(function (k) { return { name: names[k], items: groups[k] }; });
+  if (!sections.length) { return; }
+  var rows = [], price = 0, mpg = 0;
+  try {
+    var veh = memoryBook_().getSheetByName(MEMORY_TABS.vehicle[0]), lastV = veh ? veh.getLastRow() : 0;
+    (lastV > 1 ? veh.getRange(2, 1, lastV - 1, 2).getDisplayValues() : []).forEach(function (r) {
+      var n = String(r[1]).replace(/,/g, "").match(/(\d+(?:\.\d+)?)/);
+      if (n && /gas price|fuel price|price per gallon/i.test(r[0])) { price = Number(n[1]); }
+      if (n && /economy|mpg/i.test(r[0])) { mpg = Number(n[1]); }
+    });
+  } catch (err) { /* the summary still goes out without a price */ }
+  if (tot.n) {
+    rows.push(["Driven", tot.mi.toFixed(1) + " miles in " + tot.n + (tot.n === 1 ? " drive" : " drives")]);
+    rows.push(["Time on the road", tot.min + " minutes"]);
+    if (tot.gal) { rows.push(["Fuel, estimated", tot.gal.toFixed(2) + " gallons" + (price ? ", about $" + (tot.gal * price).toFixed(2) : "")]); }
+  }
+  var foot = tot.gal ? "Fuel is estimated from miles driven at " + (mpg || 17) + " mpg" + (price ? " and $" + price.toFixed(2) + " a gallon." : ". Add a Gas price row to the Vehicle tab to see the cost.") : "";
+  var title = "Copilot daily summary: " + Utilities.formatDate(now, Session.getScriptTimeZone(), "EEEE, MMMM d");
+  var plain = rows.map(function (r) { return r[0] + ": " + r[1]; }).join("\n") + (rows.length ? "\n\n" : "") + sections.map(function (sec) {
+    return sec.name + "\n" + sec.items.map(function (it) { return "- " + it.main + (it.sub ? " (" + it.sub + ")" : ""); }).join("\n");
+  }).join("\n\n") + (foot ? "\n\n" + foot : "");
   /* Always to your own inbox: it is too long for a text message address. */
-  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), "Copilot: today's captures", body);
+  MailApp.sendEmail(Session.getEffectiveUser().getEmail(), title, plain, { htmlBody: mailHtml_(title, "", rows, sections, foot) });
 }
 
 /* ---------- Leave alerts while the car is parked ---------- */

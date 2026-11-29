@@ -5,7 +5,7 @@
   "use strict";
 
   var $ = function (id) { return document.getElementById(id); };
-  var VERSION = "5.6";
+  var VERSION = "5.7";
 
   /* ------------------------------------------------------------------ */
   /* Settings (stored on this device only)                               */
@@ -3078,7 +3078,16 @@
       if (!em) { return Promise.resolve("There is no email address for " + (input.to || "that person") + " in the People tab. Add one there and this works."); }
       var eta2 = (settings.name || "I") + (settings.name ? " is" : " am") + " on the way to " + finalLabel() + " and should arrive about " + fmtClock(Date.now() + remainingSec() * 1000) + ".";
       return guardedSend("eta", em[0].toLowerCase(), eta2, function () {
-        return calPost({ action: "send_note", to: em[0], subject: "On my way", text: eta2 }).then(function () { return "Sent to " + person.name + "."; })
+        var etaAt = Date.now() + remainingSec() * 1000, left = Math.max(0, (nav.total - nav.along) / 1609.344);
+        var last = nav.stops[nav.stops.length - 1] || {}, toLine = last.addr && last.name && last.addr !== last.name ? last.name + ", " + last.addr : finalLabel();
+        return (pos.lat !== null ? whereIs(pos.lat, pos.lon) : Promise.resolve("")).then(function (from) {
+          var rows = [["Arriving", fmtClock(etaAt) + ", in " + fmtDur(remainingSec())]];
+          if (from) { rows.push(["Leaving from", from]); }
+          rows.push(["Heading to", toLine], ["Distance", left.toFixed(1) + " miles"]);
+          var who = settings.name || "On my way";
+          return calPost({ action: "send_note", to: em[0], subject: who + ": arriving " + fmtClock(etaAt), text: (settings.name || "I") + (settings.name ? " is" : " am") + " on the way and expect" + (settings.name ? "s" : "") + " to arrive at " + fmtClock(etaAt) + ".",
+            rows: rows, footer: "Sent at " + fmtClock(Date.now()) + " while driving." });
+        }).then(function () { return "Sent to " + person.name + "."; })
           .catch(function (e) { return "It did not send: " + clip(e && e.message, 140); });
       });
     }
@@ -3932,7 +3941,7 @@
   var drive = store.get("copilot.drive", null) || {};
   if (!Array.isArray(drive.trips)) { drive.trips = []; }
   if (!Array.isArray(drive.unsent)) { drive.unsent = []; }
-  var lastMeters = null, unsaved = 0, savedAt = 0, commute = null, bootAt = Date.now(), flushing = false;
+  var lastMeters = null, unsaved = 0, savedAt = 0, commute = null, bootAt = Date.now(), flushing = false, flushAt = 0;
   /* A stop shorter than this is part of the same drive: a long light, a train, a quick pickup. */
   var MERGE_MS = (Number(drive.mergeMin) > 0 ? Number(drive.mergeMin) : 5) * 60000;
   function driveSave() { unsaved = 0; savedAt = Date.now(); store.set("copilot.drive", drive); }
@@ -3978,12 +3987,15 @@
     var o = drive.open;
     if (o && !(o.dest && o.end) && now - (o.end || o.last || o.at) < MERGE_MS) { o.end = 0; return; }
     if (o) { drive.open = null; tripDone(o); }
-    drive.open = { at: now, m: 0, end: 0, last: now, dest: "", destAddr: "" };
+    var o2 = drive.open = { at: now, m: 0, end: 0, last: now, dest: "", destAddr: "", a: pos.lat !== null ? [pos.lat, pos.lon] : null };
     driveSave();
+    /* Where the drive began, looked up while it is under way so nothing waits on it at the end. */
+    if (o2.a) { whereIs(o2.a[0], o2.a[1]).then(function (w) { if (w) { o2.from = w; if (o2.item) { o2.item.from = w; } driveSave(); } }); }
   }
   function tripStop(o, when) {
     o.end = Math.max(o.at, when || Date.now());
     o.where = (weather.point && weather.point.place) || "";
+    if (typeof o.lat === "number") { whereIs(o.lat, o.lon).then(function (w) { if (w) { o.to = w; if (o.item) { o.item.to = w; } driveSave(); } }); }
   }
   function tripDone(o) {
     var end = o.end || o.last || o.at, miles = o.m || 0;
@@ -3992,9 +4004,13 @@
     try { why = cal.events.filter(function (e) { return o.dest && e.location && sameDest(o.destAddr || "", e.location) && sameDay(e.start, end); })[0]; } catch (err) { why = null; }
     var extra = why ? "For " + why.title : "";
     if (Date.now() - end > 15 * 60000) {   /* filed late, for example the next morning: keep the real time */
-      extra += (extra ? ". " : "") + "Ended " + fmtClock(end) + (sameDay(end, Date.now()) ? "" : " " + new Date(end).toLocaleDateString("en-US", { month: "short", day: "numeric" }));
+      if (!sameDay(end, Date.now())) { extra += (extra ? ". " : "") + "Driven " + new Date(end).toLocaleDateString("en-US", { month: "short", day: "numeric" }); }
     }
-    drive.unsent.push({ t: "Drive" + (o.dest ? " to " + o.dest : o.where ? " in " + o.where : ""), d: miles.toFixed(1) + " mi, " + mins + " min", x: extra, tried: 0 });
+    var item = { t: "Drive" + (o.dest ? " to " + o.dest : o.where ? " in " + o.where : ""), d: miles.toFixed(1) + " mi, " + mins + " min", x: extra, tried: 0,
+      s: o.at, e: end, a: o.a || null, b: typeof o.lat === "number" ? [o.lat, o.lon] : null, from: o.from || "", to: o.to || "",
+      gal: (miles / Math.max(5, vehicleNumber(/economy|mpg/i, 17))).toFixed(2) };
+    o.item = item;
+    drive.unsent.push(item);
     drive.unsent = drive.unsent.slice(-20);
     driveSave();
     tripFlush();
@@ -4010,7 +4026,9 @@
   function ymd(ms) { var d = new Date(ms); return d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2); }
   /* Drives wait here until the sheet has them, so no signal in a garage does not lose one. */
   function tripFlush() {
-    if (flushing || !drive.unsent.length || !calOn()) { return; }
+    if (flushing && Date.now() - flushAt < 45000) { return; }   /* a request frozen with the page does not block the rest */
+    flushing = false;
+    if (!drive.unsent.length || !calOn()) { return; }
     var it = drive.unsent[0];
     if (it.tried && it.tried < bootAt && !it.k) {   /* sent as the iPad was closing: see whether it landed before sending again */
       if (mem.at < bootAt) { return; }
@@ -4019,11 +4037,30 @@
         drive.unsent.shift(); driveSave(); tripFlush(); return;
       }
     }
-    flushing = true; it.tried = Date.now(); driveSave();
-    logSave(it.k || "trip", it.t, it.d, it.x).then(function () {
-      drive.unsent = drive.unsent.filter(function (x) { return x !== it; }); driveSave();
-      flushing = false; tripFlush();
-    }, function () { flushing = false; });
+    flushing = true; flushAt = Date.now(); it.tried = Date.now(); driveSave();
+    var send = function () {
+      logSave(it.k || "trip", it.t, it.d, it.k ? it.x : tripNote(it)).then(function () {
+        drive.unsent = drive.unsent.filter(function (x) { return x !== it; }); driveSave();
+        flushing = false; tripFlush();
+      }, function () { flushing = false; });
+    };
+    /* An address still missing at either end is looked up once, one after the other. With the iPad closing, the drive is filed at once instead. */
+    var needA = !it.k && !it.from && it.a, needB = !it.k && !it.to && it.b;
+    if (!it.geo && (needA || needB) && document.visibilityState !== "hidden") {
+      it.geo = 1;
+      (needA ? whereIs(it.a[0], it.a[1]) : Promise.resolve(it.from || "")).then(function (from) {
+        it.from = from;
+        return needB ? new Promise(function (ok) { window.setTimeout(ok, 1100); }).then(function () { return whereIs(it.b[0], it.b[1]); }) : (it.to || "");
+      }).then(function (to) { it.to = to; driveSave(); send(); }, send);
+    } else { send(); }
+  }
+  function tripNote(it) {
+    var parts = [];
+    if (it.s && it.e) { parts.push(fmtClock(it.s) + " to " + fmtClock(it.e)); }
+    if (it.from || it.to) { parts.push("From " + (it.from || "an unnamed spot") + " to " + (it.to || "an unnamed spot")); }
+    if (it.gal) { parts.push("About " + it.gal + " gal"); }
+    if (it.x) { parts.push(it.x); }
+    return parts.join(". ");
   }
   function tripSweep() {
     var o = drive.open, now = Date.now();
@@ -4034,7 +4071,12 @@
     if (o && o.end && (o.dest || now - o.end >= MERGE_MS)) { drive.open = null; tripDone(o); }
     tripFlush();
   }
-  setInterval(function () { try { tripSweep(); } catch (err) { /* bookkeeping never gets in the way of driving */ } }, 30000);
+  setInterval(function () {
+    try {
+      tripSweep();
+      if (bb.lines.length && bb.since && Date.now() - bb.since > 120000) { bbFlush(); }
+    } catch (err) { /* bookkeeping never gets in the way of driving */ }
+  }, 30000);
   document.addEventListener("visibilitychange", function () {
     try {
       if (document.visibilityState !== "hidden") { tripSweep(); return; }
@@ -4218,6 +4260,20 @@
         })();
       });
     });
+  }
+
+  /* The street address of a point, for the drive log and notes. A free lookup; empty when it cannot be reached. */
+  function whereIs(lat, lon) {
+    var ctl = window.AbortController ? new AbortController() : null;
+    var timer = window.setTimeout(function () { if (ctl) { ctl.abort(); } }, 6000);
+    return fetch("https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&addressdetails=1&lat=" + Number(lat).toFixed(6) + "&lon=" + Number(lon).toFixed(6), ctl ? { signal: ctl.signal } : {})
+      .then(function (r) { return r.ok ? r.json() : {}; })
+      .then(function (j) {
+        window.clearTimeout(timer);
+        var a = (j && j.address) || {}, st = String(a["ISO3166-2-lvl4"] || "").replace(/^US-/, "") || a.state || "";
+        var city = a.city || a.town || a.village || a.suburb || a.county || "";
+        return [[a.house_number, a.road].filter(Boolean).join(" "), city, [st, a.postcode].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+      }).catch(function () { window.clearTimeout(timer); return ""; });
   }
 
   /* Is this spot okay? City records for the block the truck is on. They do not include meters or signs. */
