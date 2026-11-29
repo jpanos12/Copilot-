@@ -40,12 +40,18 @@
     <div class="row"><button id="mic" disabled>A: voice filter on</button><button id="mic2" disabled>B: voice filter off</button><div id="meter"><i></i></div></div>
     <div class="state" style="margin-top:8px">Try A for 20 seconds, close it, then B for 20 seconds. Each time: stay silent for 10 seconds, then say one sentence. Tell me which one the music sounds right in.</div></li>
   <li><b>Say "Hey Jarvis" five times in A, then five times in B.</b> <span id="s5" class="state">Open a microphone in step 4 first.</span>
-    <div class="state" style="margin-top:8px">Music playing at the volume you really drive with. Leave two seconds between each. The count below shows how many he caught. Proof 5.</div>
+    <div class="state" style="margin-top:8px">Music playing at the volume you really drive with. Leave two seconds between each. The count below shows how many he caught. Proof 6.</div>
     <div class="row" style="font-size:22px"><span>A caught: <b id="ca">0</b></span><span>B caught: <b id="cb">0</b></span></div></li>
+  <li><b>Can he hear you over lowered music?</b> <span id="s6" class="state">Start the music first.</span>
+    <div class="state" style="margin-top:8px">Music playing at your driving volume. Tap a button, wait for "Speak now", then say: <b>Find the nearest gas station and tell me how long it takes to get there.</b> The music lowers for seven seconds and comes back by itself.</div>
+    <div class="row"><button id="hear1">Test with music at 12%</button><button id="hear2">Test with music at 30%</button></div>
+    <div class="row" id="keyrow" style="display:none"><input id="gkey" type="password" autocomplete="off" placeholder="Google key, stays on this iPad" style="min-height:48px;font-size:18px;padding:8px 12px;width:min(100%,460px)"></div>
+    <div class="state" style="margin-top:8px">At 12% he heard: <b id="h1">not tested</b></div>
+    <div class="state">At 30% he heard: <b id="h2">not tested</b></div></li>
   <li><b>Open the real apps.</b> <span class="state">First give each app its place once: open it, flick its window to the right side, and flick Copilot to the left. Then tap each button here and tell me which came up beside Copilot.</span>
     <div class="row">
       <a class="app" href="sms:">Messages</a><a class="app" href="googlegmail://">Gmail</a><a class="app" href="claude://">Claude</a>
-      <a class="app" href="slack://open">Slack</a><a class="app" href="notion://">Notion</a><a class="app" href="googlecalendar://">Google Calendar</a>
+      <a class="app" href="notion://">Notion</a><a class="app" href="googlecalendar://">Google Calendar</a>
     </div></li>
 </ol>
 
@@ -186,6 +192,51 @@
   $("pause").onclick = function () { if (player) { player.pause(); } };
   $("duck").onclick = function () { if (player) { player.setVolume(0.12).then(function () { log("volume lowered"); }); } };
   $("full").onclick = function () { if (player) { player.setVolume(0.6).then(function () { log("volume normal"); }); } };
+
+  /* What Copilot's speech-to-text makes of one sentence said over lowered music, voice filter off. */
+  var hearing = false;
+  function googleKey() {
+    var k = "";
+    try { k = (JSON.parse(localStorage.getItem("copilot.settings") || "{}") || {}).gkey || ""; } catch (e) { k = ""; }
+    return k || $("gkey").value.trim();
+  }
+  function hearTest(vol, outId) {
+    if (hearing) { return; }
+    var key = googleKey();
+    if (!key) { $("keyrow").style.display = "flex"; set("s6", "This page cannot see Copilot's Google key. Paste it in the box below, then tap again.", "bad"); log("hear test: no Google key visible to this page"); return; }
+    if (micStream) { micClose(); }
+    hearing = true; set("s6", "Opening the microphone...");
+    var AC = window.AudioContext || window.webkitAudioContext, ctx = null, stream = null, chunks = [], total = 0;
+    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } }).then(function (s) {
+      stream = s; ctx = new AC();
+      var src = ctx.createMediaStreamSource(s), node = ctx.createScriptProcessor(4096, 1, 1);
+      node.onaudioprocess = function (ev) { var d = new Float32Array(ev.inputBuffer.getChannelData(0)); chunks.push(d); total += d.length; };
+      src.connect(node); node.connect(ctx.destination);
+      if (player) { player.setVolume(vol); }
+      set("s6", "Speak now. Seven seconds.", "ok");
+      return sleep(7000).then(function () {
+        node.onaudioprocess = null; try { src.disconnect(); node.disconnect(); } catch (e) { /* ignore */ }
+        if (player) { player.setVolume(0.6); }
+        var rate = ctx.sampleRate; s.getTracks().forEach(function (t) { t.stop(); }); ctx.close();
+        var all = new Float32Array(total), at = 0; chunks.forEach(function (c) { all.set(c, at); at += c.length; });
+        var ratio = rate / 16000, n = Math.floor(all.length / ratio), out = new Float32Array(n), e = 0;
+        for (var i = 0; i < n; i++) { var a = Math.floor(i * ratio), b = Math.max(a + 1, Math.floor((i + 1) * ratio)), sum = 0; for (var j = a; j < b; j++) { sum += all[j]; } out[i] = sum / (b - a); e += out[i] * out[i]; }
+        var rms = Math.sqrt(e / Math.max(1, n)), gain = Math.max(1, Math.min(40, 0.06 / Math.max(0.0005, rms)));
+        var bytes = new Uint8Array(n * 2), view = new DataView(bytes.buffer);
+        for (var k = 0; k < n; k++) { view.setInt16(k * 2, Math.max(-32767, Math.min(32767, Math.round(out[k] * gain * 32767))), true); }
+        var bin = ""; for (var m = 0; m < bytes.length; m += 8192) { bin += String.fromCharCode.apply(null, bytes.subarray(m, m + 8192)); }
+        set("s6", "Working out what he heard...");
+        log("hear test at " + Math.round(vol * 100) + "%: level " + rms.toFixed(4) + ", gain " + gain.toFixed(1) + ", " + (n / 16000).toFixed(1) + " s");
+        return fetch("https://speech.googleapis.com/v1/speech:recognize?key=" + encodeURIComponent(key), { method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ config: { encoding: "LINEAR16", sampleRateHertz: 16000, languageCode: "en-US", enableAutomaticPunctuation: true }, audio: { content: btoa(bin) } }) });
+      });
+    }).then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { if (!r.ok) { throw new Error((j.error && j.error.message) || ("Google answered " + r.status)); } return (j.results || []).map(function (x) { return x.alternatives && x.alternatives[0] ? x.alternatives[0].transcript : ""; }).join(" ").replace(/\s+/g, " ").trim(); }); })
+      .then(function (text) { hearing = false; $(outId).textContent = text || "(nothing)"; set("s6", "Done. Try the other level too.", "ok"); log("HEARD at " + Math.round(vol * 100) + "%: " + (text || "(nothing)")); })
+      .catch(function (e) { hearing = false; if (player) { player.setVolume(0.6); } try { if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); } } catch (x) { /* ignore */ } set("s6", "Test failed: " + e.message, "bad"); log("hear test failed: " + e.message); });
+  }
+  $("hear1").onclick = function () { hearTest(0.12, "h1"); };
+  $("hear2").onclick = function () { hearTest(0.3, "h2"); };
+  log("Copilot settings visible to this page: " + (localStorage.getItem("copilot.settings") ? "yes" : "no") + ", Spotify sign-in stored: " + (localStorage.getItem("copilot.spotify") ? "yes" : "no"));
 
   /* The same "Hey Jarvis" detector Copilot uses, counting what it catches in each microphone mode. */
   var wk = { node: null, src: null, queue: [], busy: false, best: 0, cool: 0, mode: "A", lvl: 0 };
