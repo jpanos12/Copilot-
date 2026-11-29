@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval' https://*.googleapis.com https://*.gstatic.com *.google.com https://*.ggpht.com *.googleusercontent.com blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' https://*.googleapis.com https://*.gstatic.com *.google.com *.googleusercontent.com data: blob:; font-src 'self' https://fonts.gstatic.com; media-src 'self' blob: data:; worker-src blob:; frame-src *.google.com; manifest-src 'self'; connect-src 'self' https://script.googleusercontent.com https://api.anthropic.com https://api.weather.gov https://data.cityofchicago.org https://nominatim.openstreetmap.org https://*.googleapis.com *.google.com https://*.gstatic.com data: blob:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval' https://sdk.scdn.co https://*.googleapis.com https://*.gstatic.com *.google.com https://*.ggpht.com *.googleusercontent.com blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' https://*.scdn.co https://*.spotifycdn.com https://*.googleapis.com https://*.gstatic.com *.google.com *.googleusercontent.com data: blob:; font-src 'self' https://fonts.gstatic.com; media-src 'self' blob: data: https://*.scdn.co https://*.spotifycdn.com https://*.spotify.com; worker-src blob:; frame-src *.google.com https://sdk.scdn.co; manifest-src 'self'; connect-src 'self' https://api.spotify.com https://accounts.spotify.com https://*.spotify.com wss://*.spotify.com https://*.scdn.co https://*.spotifycdn.com https://script.googleusercontent.com https://api.anthropic.com https://api.weather.gov https://data.cityofchicago.org https://nominatim.openstreetmap.org https://*.googleapis.com *.google.com https://*.gstatic.com data: blob:; base-uri 'none'; form-action 'none'">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Copilot">
@@ -12,10 +12,10 @@
 <meta name="robots" content="noindex">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icon-180.png">
-<link rel="stylesheet" href="app.css?v=5.13">
+<link rel="stylesheet" href="app.css?v=5.14">
 <title>Copilot</title>
 </head>
-<body data-version="5.13">
+<body data-version="5.14">
 
 <!-- Start screen: one tap unlocks voice, location and the wake lock -->
 <div class="start" id="start">
@@ -133,6 +133,29 @@
     </div>
   </div>
 
+  <!-- Music and the real apps. The apps open beside Copilot; Spotify plays inside it so the microphone keeps working. -->
+  <div class="dock" id="dock">
+    <section class="sp" id="sp" aria-label="Spotify player" data-state="off">
+      <img class="sp-art" id="sp-art" alt="" hidden>
+      <div class="sp-text">
+        <span class="sp-title" id="sp-title">Spotify</span>
+        <span class="sp-sub" id="sp-sub">Tap play to start</span>
+      </div>
+      <div class="sp-btns">
+        <button class="icon-btn" id="sp-prev" type="button" aria-label="Previous track"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5v14M19 5l-9 7 9 7z"/></svg></button>
+        <button class="icon-btn" id="sp-toggle" type="button" aria-label="Play"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="sp-toggle-icon" d="M7 4l13 8-13 8z"/></svg></button>
+        <button class="icon-btn" id="sp-next" type="button" aria-label="Next track"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17 5v14M5 5l9 7-9 7z"/></svg></button>
+      </div>
+    </section>
+    <nav class="apps" aria-label="Apps">
+      <a class="app-btn" href="sms:">Messages</a>
+      <a class="app-btn" href="googlegmail://">Gmail</a>
+      <a class="app-btn" href="claude://">Claude</a>
+      <a class="app-btn" href="notion://">Notion</a>
+      <a class="app-btn" href="googlecalendar://">Calendar</a>
+    </nav>
+  </div>
+
   <footer class="foot">
     <section class="cluster" aria-label="Speed and heading">
       <span class="speed"><span class="speed-num" id="speed">0</span><span class="speed-unit">mph</span></span>
@@ -212,7 +235,7 @@
         <button type="button" data-mode="night">Night</button>
       </div>
       <button class="pill-btn" type="button" id="open-settings">Settings and keys</button>
-      <a class="pill-btn" href="spotify-test.html?v=6" style="display:inline-block;text-decoration:none;margin-left:8px">Spotify proof</a>
+      <a class="pill-btn" href="spotify-test.html?v=7" style="display:inline-block;text-decoration:none;margin-left:8px">Spotify sign-in and tests</a>
       <p class="fine" id="spotify-note"></p>
       <p class="fine" id="relay-note">Mac relay: not connected yet.</p>
       <h3>Things you can say</h3>
@@ -416,6 +439,6 @@
   </form>
 </dialog>
 
-<script src="app.js?v=5.13"></script>
+<script src="app.js?v=5.14"></script>
 </body>
 </html>

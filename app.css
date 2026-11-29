@@ -212,6 +212,24 @@ body.moving .caption.rest { background: transparent; }
 .action { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: center; }
 .stop-btn { min-height: 44px; }
 
+/* ---------- Music and apps row ---------- */
+
+.dock { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px 8px 20px; background: var(--pad); border-top: 1px solid var(--line); flex: none; }
+.sp { display: flex; align-items: center; gap: 12px; flex: 1 1 320px; min-width: 0; max-width: 480px; }
+.sp-art { width: 50px; height: 50px; flex: none; object-fit: cover; background: var(--drawer); }
+.sp-text { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-width: 0; }
+.sp-title { font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sp-sub { color: var(--dim); font-size: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sp[data-state="low"] .sp-sub { color: var(--warn); }
+.sp-btns { display: flex; gap: 6px; flex: none; }
+.apps { display: flex; gap: 8px; flex: none; }
+.app-btn {
+  min-height: 50px; min-width: 96px; padding: 0 12px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line); color: var(--text); font-weight: 700; text-decoration: none;
+}
+.app-btn:active { border-color: var(--accent); color: var(--accent); }
+
 /* ---------- Bottom strip ---------- */
 
 .foot { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 8px 12px 8px 20px; background: var(--pad); border-top: 1px solid var(--line); flex: none; }
@@ -311,6 +329,10 @@ body.moving .caption.rest { background: transparent; }
   .mid { padding: 10px 12px 6px; }
   .caption-row { padding: 0 12px 8px; }
   .foot { padding: 8px 12px; flex-wrap: wrap; row-gap: 8px; }
+  .dock { padding: 8px 12px; flex-wrap: wrap; row-gap: 8px; }
+  .sp { flex: 1 1 100%; max-width: none; }
+  .apps { flex: 1 1 100%; gap: 6px; }
+  .app-btn { flex: 1 1 0; min-width: 0; padding: 0 4px; font-size: 15px; }
   .foot-btns { flex: 1; justify-content: space-between; }
   .speed-num { font-size: 36px; }
   .trip { display: none; }

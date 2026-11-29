@@ -28,3 +28,7 @@ On iPad, "Hey Jarvis" is heard on the device by the files in `wake/`. See `wake/
 ## Calendar
 
 `bridge/calendar-bridge.gs` is a small Google Apps Script you run in your own Google account. It lets Copilot read your upcoming events for the agenda and time-to-leave alerts. Setup steps are at the top of that file. The link and passcode are stored on the iPad only.
+
+## Music and apps row
+
+Spotify plays inside Copilot through the Web Playback SDK, because the Spotify app silences a web app's microphone on iPadOS. While music plays the microphone runs with the voice filter off and a fixed gain, and the music lowers (never pauses) whenever Copilot listens or speaks. The `music` tool lets Jarvis play, pause, skip, or play something by name. Sign-in is done once on `spotify-test.html`; the token stays in this device's storage. The app buttons are plain links that open the real apps, which iPadOS places beside Copilot once each window has been placed there by hand.
