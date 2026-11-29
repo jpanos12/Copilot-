@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Copilot: Spotify proof</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; padding: 20px 22px 60px; background: #04090d; color: #e8f1f5; font: 18px/1.45 -apple-system, "Helvetica Neue", Arial, sans-serif; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  p.lead { color: #9fb3bd; margin: 0 0 18px; max-width: 60ch; }
+  ol { padding-left: 22px; margin: 0 0 18px; max-width: 62ch; }
+  li { margin: 0 0 14px; }
+  button { font: inherit; font-weight: 600; color: #04090d; background: #3fd2f0; border: 0; border-radius: 10px; padding: 12px 18px; min-height: 48px; margin: 6px 8px 0 0; }
+  button.quiet { background: #17303b; color: #e8f1f5; }
+  button:disabled { opacity: 0.4; }
+  .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 6px; }
+  .state { color: #9fb3bd; }
+  .ok { color: #6fe3a1; } .bad { color: #ff8a7a; }
+  #meter { width: 260px; height: 14px; background: #17303b; border-radius: 7px; overflow: hidden; }
+  #meter i { display: block; height: 100%; width: 0; background: #3fd2f0; }
+  #log { white-space: pre-wrap; font: 14px/1.5 ui-monospace, Menlo, monospace; background: #0b161c; border-radius: 10px; padding: 12px 14px; margin-top: 18px; color: #b9cbd3; max-width: 100%; overflow-wrap: anywhere; }
+  a { color: #3fd2f0; }
+</style>
+</head>
+<body>
+<h1>Spotify inside Copilot: proof</h1>
+<p class="lead">Four steps, about five minutes. This page only checks whether Spotify can play inside Copilot's own window while the microphone is open. Run it from the Copilot Home Screen app, with the truck or a speaker connected the way you drive.</p>
+
+<ol>
+  <li><b>Sign in to Spotify.</b> <span id="s1" class="state">Not connected.</span>
+    <div class="row"><button id="connect">Connect Spotify</button><button id="forget" class="quiet">Disconnect</button></div></li>
+  <li><b>Start the player.</b> <span id="s2" class="state">Not started.</span>
+    <div class="row"><button id="start" disabled>Start player</button></div></li>
+  <li><b>Play music.</b> <span id="s3" class="state">Nothing playing.</span>
+    <div class="row"><button id="play" disabled>Play</button><button id="pause" class="quiet" disabled>Pause</button><button id="duck" class="quiet" disabled>Lower</button><button id="full" class="quiet" disabled>Normal</button></div></li>
+  <li><b>Open the microphone while it plays.</b> <span id="s4" class="state">Microphone closed.</span>
+    <div class="row"><button id="mic" disabled>Open microphone</button><div id="meter"><i></i></div></div>
+    <div class="state" style="margin-top:8px">With the music playing and you silent, the bar should stay low. Say a sentence: it should jump. Then tell me whether the music kept playing and how it sounded.</div></li>
+</ol>
+
+<div class="row"><button id="back" class="quiet">Back to Copilot</button></div>
+<div id="log" aria-live="polite">Report for Claude:</div>
+
+<script>
+(function () {
+  "use strict";
+  /* The client ID names the app on Spotify's side. It is public by design: it appears in the address of every sign-in. */
+  var CLIENT_ID = "";
+  var REDIRECT = location.origin + location.pathname;
+  var SCOPES = "streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state";
+  var KEY = "copilot.spotify", $ = function (id) { return document.getElementById(id); };
+  var tok = null, player = null, deviceId = "", micStream = null, micCtx = null;
+  try { tok = JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { tok = null; }
+
+  function log(line) { $("log").textContent += "\n" + new Date().toLocaleTimeString() + "  " + line; }
+  function set(id, text, cls) { var el = $(id); el.textContent = text; el.className = "state" + (cls ? " " + cls : ""); }
+  function b64url(buf) { return btoa(String.fromCharCode.apply(null, new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+  function save() { try { localStorage.setItem(KEY, JSON.stringify(tok)); } catch (e) { /* kept for this visit only */ } }
+
+  log("standalone app: " + (navigator.standalone === true || matchMedia("(display-mode: standalone)").matches) + " | " + navigator.userAgent.replace(/^.*?\((.*?)\).*?(Version\/[\d.]+)?.*$/, "$1 $2"));
+  log("protected playback support: " + (typeof navigator.requestMediaKeySystemAccess === "function"));
+
+  function tokenCall(fields) {
+    fields.client_id = CLIENT_ID;
+    return fetch("https://accounts.spotify.com/api/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: Object.keys(fields).map(function (k) { return encodeURIComponent(k) + "=" + encodeURIComponent(fields[k]); }).join("&") })
+      .then(function (r) { return r.json().then(function (j) { if (!r.ok) { throw new Error(j.error_description || j.error || ("sign-in " + r.status)); } return j; }); })
+      .then(function (j) { tok = { access: j.access_token, refresh: j.refresh_token || (tok && tok.refresh) || "", until: Date.now() + (Number(j.expires_in) || 3600) * 1000 - 60000 }; save(); return tok.access; });
+  }
+  function token() {
+    if (!tok) { return Promise.reject(new Error("not signed in")); }
+    if (Date.now() < tok.until) { return Promise.resolve(tok.access); }
+    return tokenCall({ grant_type: "refresh_token", refresh_token: tok.refresh });
+  }
+  function api(method, path, body) {
+    return token().then(function (t) {
+      return fetch("https://api.spotify.com/v1" + path, { method: method, headers: { authorization: "Bearer " + t, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+    }).then(function (r) {
+      if (r.status === 204 || r.status === 202) { return {}; }
+      return r.text().then(function (t) { var j = {}; try { j = JSON.parse(t); } catch (e) { j = {}; } if (!r.ok) { throw new Error((j.error && (j.error.message || j.error.reason)) || ("Spotify " + r.status)); } return j; });
+    });
+  }
+
+  function signedIn() {
+    set("s1", "Connected.", "ok"); $("start").disabled = false;
+    api("GET", "/me").then(function (me) { set("s1", "Connected as " + (me.display_name || "you") + ", plan: " + (me.product || "unknown") + ".", me.product === "premium" ? "ok" : "bad"); log("account plan: " + me.product); })
+      .catch(function (e) { log("account check failed: " + e.message); });
+  }
+
+  $("connect").onclick = function () {
+    if (!CLIENT_ID) { set("s1", "The Spotify app is not set up yet.", "bad"); return; }
+    var bytes = new Uint8Array(48); crypto.getRandomValues(bytes);
+    var verifier = b64url(bytes);
+    localStorage.setItem(KEY + ".v", verifier);
+    crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)).then(function (hash) {
+      location.href = "https://accounts.spotify.com/authorize?response_type=code&client_id=" + encodeURIComponent(CLIENT_ID) + "&redirect_uri=" + encodeURIComponent(REDIRECT) +
+        "&code_challenge_method=S256&code_challenge=" + b64url(hash) + "&scope=" + encodeURIComponent(SCOPES);
+    });
+  };
+  $("forget").onclick = function () { tok = null; localStorage.removeItem(KEY); set("s1", "Not connected."); log("disconnected"); };
+  $("back").onclick = function () { location.href = "./"; };
+
+  var q = new URLSearchParams(location.search);
+  if (q.get("error")) { set("s1", "Spotify said: " + q.get("error"), "bad"); log("sign-in refused: " + q.get("error")); history.replaceState(null, "", REDIRECT); }
+  else if (q.get("code")) {
+    var v = localStorage.getItem(KEY + ".v") || "";
+    history.replaceState(null, "", REDIRECT);
+    if (!v) { set("s1", "The sign-in came back to a different window. Tap Connect again.", "bad"); log("sign-in returned without its verifier: storage is not shared with the sign-in window"); }
+    else {
+      tokenCall({ grant_type: "authorization_code", code: q.get("code"), redirect_uri: REDIRECT, code_verifier: v })
+        .then(function () { log("signed in"); signedIn(); }, function (e) { set("s1", "Sign-in failed: " + e.message, "bad"); log("sign-in failed: " + e.message); });
+    }
+  } else if (tok) { signedIn(); }
+
+  window.onSpotifyWebPlaybackSDKReady = function () { log("player code loaded"); };
+  $("start").onclick = function () {
+    if (!window.Spotify) { set("s2", "The player code did not load.", "bad"); log("player code missing"); return; }
+    if (player) { player.disconnect(); }
+    player = new window.Spotify.Player({ name: "Copilot", volume: 0.6, getOAuthToken: function (cb) { token().then(cb, function (e) { log("token: " + e.message); }); } });
+    ["initialization_error", "authentication_error", "account_error", "playback_error"].forEach(function (ev) {
+      player.addListener(ev, function (e) { set(ev === "playback_error" ? "s3" : "s2", ev.replace(/_/g, " ") + ": " + (e && e.message), "bad"); log(ev + ": " + (e && e.message)); });
+    });
+    player.addListener("autoplay_failed", function () { log("autoplay blocked by the browser"); });
+    player.addListener("not_ready", function () { set("s2", "Player went offline.", "bad"); log("player not ready"); });
+    player.addListener("ready", function (d) {
+      deviceId = d.device_id; set("s2", "Player ready inside this window.", "ok"); log("player ready");
+      ["play", "pause", "duck", "full", "mic"].forEach(function (id) { $(id).disabled = false; });
+    });
+    player.addListener("player_state_changed", function (st) {
+      if (!st) { return; }
+      var tr = st.track_window && st.track_window.current_track;
+      set("s3", (st.paused ? "Paused: " : "Playing: ") + (tr ? tr.name + ", " + tr.artists.map(function (a) { return a.name; }).join(", ") : "a track"), st.paused ? "" : "ok");
+    });
+    if (player.activateElement) { player.activateElement(); }
+    player.connect().then(function (ok) { log("player connect: " + ok); if (!ok) { set("s2", "The player could not connect.", "bad"); } });
+    set("s2", "Starting...");
+  };
+  $("play").onclick = function () {
+    if (player && player.activateElement) { player.activateElement(); }
+    api("PUT", "/me/player", { device_ids: [deviceId], play: true }).then(function () { log("playback moved to this window"); return new Promise(function (ok) { setTimeout(ok, 2500); }); })
+      .then(function () { return player.getCurrentState(); })
+      .then(function (st) { if (!st || st.paused) { log("nothing resumed, starting your liked songs"); return api("PUT", "/me/player/play?device_id=" + encodeURIComponent(deviceId), { context_uri: "spotify:collection:tracks" }).catch(function (e) { log("liked songs: " + e.message); return player.resume(); }); } })
+      .catch(function (e) { set("s3", "Could not start: " + e.message, "bad"); log("play failed: " + e.message); });
+  };
+  $("pause").onclick = function () { if (player) { player.pause(); } };
+  $("duck").onclick = function () { if (player) { player.setVolume(0.12).then(function () { log("volume lowered"); }); } };
+  $("full").onclick = function () { if (player) { player.setVolume(0.6).then(function () { log("volume normal"); }); } };
+
+  $("mic").onclick = function () {
+    if (micStream) { micStream.getTracks().forEach(function (t) { t.stop(); }); micStream = null; if (micCtx) { micCtx.close(); micCtx = null; } set("s4", "Microphone closed."); $("mic").textContent = "Open microphone"; log("microphone closed"); return; }
+    var t0 = Date.now();
+    navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }).then(function (s) {
+      micStream = s; $("mic").textContent = "Close microphone";
+      var tr = s.getAudioTracks()[0], st = tr.getSettings ? tr.getSettings() : {};
+      var AC = window.AudioContext || window.webkitAudioContext; micCtx = new AC();
+      var an = micCtx.createAnalyser(); an.fftSize = 1024; micCtx.createMediaStreamSource(s).connect(an);
+      var buf = new Float32Array(an.fftSize), peak = 0, quiet = 1, n = 0;
+      set("s4", "Microphone open: " + (tr.label || "unnamed") + ".", "ok");
+      log("microphone open in " + (Date.now() - t0) + " ms: " + (tr.label || "?") + " | " + (st.sampleRate || "?") + " Hz, context " + micCtx.sampleRate + " Hz, echo cancel " + st.echoCancellation);
+      tr.onended = function () { set("s4", "The iPad took the microphone away.", "bad"); log("microphone ended by the system"); };
+      tr.onmute = function () { log("microphone muted by the system"); };
+      (function tick() {
+        if (!micStream) { return; }
+        an.getFloatTimeDomainData(buf);
+        var sum = 0; for (var i = 0; i < buf.length; i++) { sum += buf[i] * buf[i]; }
+        var rms = Math.sqrt(sum / buf.length);
+        peak = Math.max(peak, rms); quiet = Math.min(quiet, rms); n++;
+        $("meter").firstElementChild.style.width = Math.min(100, Math.round(rms * 600)) + "%";
+        if (n % 300 === 0) { log("mic level: quietest " + quiet.toFixed(4) + ", loudest " + peak.toFixed(4)); peak = 0; quiet = 1;
+          if (player) { player.getCurrentState().then(function (ps) { log("music while mic is open: " + (ps ? (ps.paused ? "PAUSED" : "playing") : "no state")); }); } }
+        requestAnimationFrame(tick);
+      })();
+    }).catch(function (e) { set("s4", "Microphone refused: " + e.message, "bad"); log("microphone failed: " + e.name + " " + e.message); });
+  };
+})();
+</script>
+<script src="https://sdk.scdn.co/spotify-player.js"></script>
+</body>
+</html>
